@@ -109,6 +109,24 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       ],
     },
   ],
+  [ProviderDriverKind.make("omp")]: [
+    {
+      id: "thinking",
+      label: msg({ context: "model option name" })`Thinking`,
+      type: "select",
+      choices: [
+        { id: "off", label: msg({ context: "reasoning level" })`Off` },
+        // oxlint-disable-next-line t3code/no-untranslated-copy -- Match OMP's native setting value label; there is no shared reasoning-level key for Auto.
+        { id: "auto", label: "Auto" },
+        { id: "minimal", label: msg({ context: "reasoning level" })`Minimal` },
+        { id: "low", label: msg({ context: "reasoning level" })`Low` },
+        { id: "medium", label: msg({ context: "reasoning level" })`Medium` },
+        { id: "high", label: msg({ context: "reasoning level" })`High`, isDefault: true },
+        { id: "xhigh", label: msg({ context: "reasoning level" })`Extra High` },
+        { id: "max", label: msg({ context: "reasoning level" })`Max` },
+      ],
+    },
+  ],
   [ProviderDriverKind.make("opencode")]: [
     {
       id: "variant",

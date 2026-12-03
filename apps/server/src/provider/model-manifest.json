@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-02T21:00:00Z",
+  "updatedAt": "2026-12-04T00:00:00Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -120,6 +120,12 @@
         { "range": ">=0.0.13", "status": "supported" },
         { "range": "<0.0.13", "status": "unsupported" }
       ]
+    },
+    {
+      "driver": "omp",
+      "t3CodeRange": ">=0.0.46",
+      "recommendedRange": ">=19.0.0",
+      "ranges": [{ "range": ">=19.0.0", "status": "supported" }]
     }
   ],
   "currentModels": {
