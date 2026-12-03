@@ -21,6 +21,7 @@ export interface EditorDescriptor {
   readonly type: "select" | "boolean";
   readonly id: string;
   readonly label: string;
+  readonly role?: ProviderOptionDescriptor["role"] | undefined;
   readonly choices: ReadonlyArray<EditorChoice>;
   readonly currentBooleanValue?: boolean | undefined;
   readonly description?: string | undefined;
@@ -37,6 +38,7 @@ export interface DescriptorPreset<Label = string> {
   readonly id: string;
   readonly label: Label;
   readonly type: "select" | "boolean";
+  readonly role?: ProviderOptionDescriptor["role"] | undefined;
   readonly choices?: ReadonlyArray<{ id: string; label: Label; isDefault?: boolean }>;
 }
 
@@ -114,6 +116,7 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       id: "thinking",
       label: msg({ context: "model option name" })`Thinking`,
       type: "select",
+      role: "reasoning",
       choices: [
         { id: "off", label: msg({ context: "reasoning level" })`Off` },
         // oxlint-disable-next-line t3code/no-untranslated-copy -- Match OMP's native setting value label; there is no shared reasoning-level key for Auto.
@@ -181,6 +184,7 @@ export function descriptorFromPreset(preset: DescriptorPreset): EditorDescriptor
     type: preset.type,
     id: preset.id,
     label: preset.label,
+    ...(preset.role === undefined ? {} : { role: preset.role }),
     choices: (preset.choices ?? []).map(choiceFromPreset),
   };
 }
@@ -211,6 +215,9 @@ function descriptorToEditor(descriptor: ProviderOptionDescriptor): EditorDescrip
     type: descriptor.type,
     id: descriptor.id,
     label: descriptor.label,
+    ...(descriptor.type === "select" && descriptor.role !== undefined
+      ? { role: descriptor.role }
+      : {}),
     ...(descriptor.description !== undefined ? { description: descriptor.description } : {}),
     ...(descriptor.type === "boolean" && descriptor.currentValue !== undefined
       ? { currentBooleanValue: descriptor.currentValue }
@@ -297,6 +304,7 @@ export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinit
       id,
       label,
       type: "select",
+      ...(descriptor.role === undefined ? {} : { role: descriptor.role }),
       ...(descriptor.description !== undefined ? { description: descriptor.description } : {}),
       options,
       ...(currentValue ? { currentValue } : {}),

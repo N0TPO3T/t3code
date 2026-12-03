@@ -13,7 +13,6 @@ import {
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -27,7 +26,7 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { type OmpAdapterV2DriverEnv, makeOmpAdapterV2Driver } from "./adapter.ts";
 import { buildInitialOmpProviderSnapshot, checkOmpProviderStatus } from "./status.ts";
 
-import { OMP_DRIVER_KIND } from "./acpSupport.ts";
+import { mergeOmpInstanceEnvironment, OMP_DRIVER_KIND } from "./acpSupport.ts";
 
 const decodeOmpSettings = Schema.decodeSync(OmpSettings);
 const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
@@ -74,7 +73,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv> = {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const processEnv = yield* mergeProviderInstanceEnvironment(
+    const processEnv = yield* mergeOmpInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
     );

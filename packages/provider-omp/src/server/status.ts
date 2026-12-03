@@ -142,7 +142,7 @@ function snapshot(
               configuredDefault === undefined ? "Default" : `Default (${configuredDefault.name})`,
             isDefault: true,
             isCustom: false,
-            capabilities: configuredDefault?.capabilities ?? fallback,
+            capabilities: fallback,
           },
           ...catalog,
         ],

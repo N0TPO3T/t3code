@@ -1,22 +1,73 @@
 # Syncing the native OMP fork
 
-OMP is an opt-in built-in provider. Enable it in Providers, and use the binary from your `PATH`, an Orca-managed runtime on macOS, or an explicit path. Authentication remains in the OMP CLI (`omp login`). T3's background health check does not start an ACP session. The passive catalog uses the host OMP configuration and forwards `--config` overlays; session-only flags such as `--profile` and `--preset` can change what the running agent offers.
+OMP is an opt-in built-in provider. Enable it in Providers, and use the binary from your `PATH`, an Orca-managed runtime on macOS, or an explicit path. Authentication remains in the OMP CLI (`omp login`); configure provider and tool API keys on the OMP instance to use them instead of the CLI credential store. T3's background health check does not start an ACP session. The passive catalog uses the host OMP configuration and forwards `--config` overlays; session-only flags such as `--profile` and `--preset` can change what the running agent offers.
 
 ## Fork boundary
 
-- `packages/provider-omp` owns the settings, binary resolver, passive probes, OMP ACP flavor, and protocol tests. Shared ACP, Pi, ACP Registry, and orchestration production code remain upstream.
-- `packages/contracts`, `packages/client-runtime`, and `apps/server` register the driver, default model, disabled default, settings, and version policy. Bump `model-manifest.json`'s `updatedAt` whenever changing compatibility metadata.
-- `apps/web` registers settings search, the runtime catalog, and custom-model editing. `apps/mobile` generates the OMP chip icon from the same client definition. `scripts/knip-check.ts`, `scripts/release-smoke.ts`, and `pnpm-lock.yaml` register the workspace for checks and packaging.
+`packages/provider-omp/` owns OMP settings, binary discovery, passive probes, ACP adaptation, and protocol tests. Shared ACP, Pi, ACP Registry, and orchestration code stay upstream.
+
+Outside the provider package, the fork modifies:
+
+- `apps/mobile/assets/context-chip-icons/provider-omp.png`
+- `apps/mobile/scripts/sync-context-chip-icons.mjs`
+- `apps/mobile/src/lib/contextChipIcons.generated.ts`
+- `apps/server/package.json`
+- `apps/server/src/policy/managedProviders.ts`
+- `apps/server/src/provider/builtInDrivers.ts`
+- `apps/server/src/provider/model-manifest.json`
+- `apps/server/src/provider/providerStatusCache.ts`
+- `apps/server/src/settingsSecrets.ts`
+- `apps/web/src/components/settings/ProviderModelsSection.tsx`
+- `apps/web/src/components/settings/customModelEditor.logic.test.ts`
+- `apps/web/src/components/settings/customModelEditor.logic.ts`
+- `apps/web/src/components/settings/settingsSearch.ts`
+- `apps/web/src/providerModels.ts`
+- `docs/fork-omp-sync.md`
+- `packages/client-runtime/package.json`
+- `packages/client-runtime/src/providerClients.ts`
+- `packages/contracts/src/model.ts`
+- `packages/contracts/src/settings.ts`
+- `pnpm-lock.yaml`
+- `scripts/knip-check.ts`
+- `scripts/release-smoke.ts`
 
 ## Upstream sync
 
-1. Fetch upstream, then rebase the fork branch onto the upstream branch used for the fork. Resolve registration conflicts in favor of upstream's shape; reapply the OMP entry rather than replacing a registry. Do not transplant OMP logic into a shared provider.
-2. Resolve package manifests first, then run `vp i --no-frozen-lockfile` to regenerate the lockfile. Run `node apps/mobile/scripts/sync-context-chip-icons.mjs` if the icon, generator, or mobile registry changed.
-3. Run `vp test run packages/provider-omp`, affected workspace typechecks, `vp run knip:check`, `vp run i18n:check`, and `vp run check:changed`. Source `$HOME/.config/vite-plus/env` before `vp`. Diff the fork against the new base and confirm it has no production changes in `packages/{provider-acp,provider-pi,provider-acp-registry}` or `apps/server/src/orchestration-v2`.
-4. Smoke test with an isolated T3 state directory and OMP workspace: compare explicit and auto-discovered status; switch model and thinking level; accept and decline tool requests; interrupt a streaming turn and then resume; confirm the thread lists and calls T3's `delegate_task`. Test OMP as both parent and destination when replaying orchestration and handoff scenarios. Never point a test server at `~/.t3/userdata`.
+From the repository root with a clean worktree and the `upstream` remote configured:
+
+```sh
+git fetch upstream
+git checkout feat/omp-provider
+git rebase upstream/main
+```
+
+Resolve registration conflicts by keeping upstream's registry shape and reapplying the OMP entry. On manifest conflicts, retain the OMP compatibility entry and bump `updatedAt` in `apps/server/src/provider/model-manifest.json` so the bundled manifest is newer than upstream's cached copy.
+
+After resolving manifests, regenerate the lockfile and mobile icon:
+
+```sh
+. "$HOME/.config/vite-plus/env"
+vp i --no-frozen-lockfile
+node apps/mobile/scripts/sync-context-chip-icons.mjs
+```
+
+Run the quality gates and check the fork boundary:
+
+```sh
+. "$HOME/.config/vite-plus/env"
+vp test run packages/provider-omp apps/web/src/components/settings/customModelEditor.logic.test.ts
+vp run --filter @t3tools/provider-omp --filter @t3tools/contracts --filter @t3tools/client-runtime --filter t3 --filter @t3tools/web typecheck
+vp run knip:check
+vp run i18n:check
+vp run check:changed
+git diff --name-status upstream/main...HEAD
+git diff --exit-code upstream/main -- packages/provider-acp packages/provider-pi packages/provider-acp-registry apps/server/src/orchestration-v2
+```
+
+Use an isolated T3 state directory and OMP workspace for smoke tests. Compare explicit and auto-discovered status; switch model and thinking level; accept and decline tool requests; interrupt a streaming turn and resume it. Test OMP as both the caller and the destination of `delegate_task` and in cross-provider handoff. Never point a test server at `~/.t3/userdata`.
 
 OMP 19.3.0 advertised HTTP MCP and called `delegate_task` through T3's authenticated streamable HTTP endpoint in an isolated adapter smoke. Keep HTTP enabled; the shared ACP runtime negotiates the transport. The smoke verified the tool transport and handler, not child orchestration.
 
 OMP settled an interrupted streaming prompt without losing the native session; keep ACP cancellation in `wait-for-prompt` mode. Approval mode is a startup flag. On 19.3.0, Supervised presented a file write as a structured question and bash as an approval card; Accept edits let the write through and asked about bash; Full access asked about neither. The same native session ID resumed across modes.
 
-T3 restores the session-setup model when the user selects Default, then applies thinking against the live model's choices. Do not send `default` as a model ID.
+T3 restores the session-setup model when the user selects Default. The Default picker lists all eight thinking levels because the actual model can vary; a session skips levels the live model does not advertise. Do not send `default` as a model ID.

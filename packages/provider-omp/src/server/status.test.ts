@@ -86,12 +86,12 @@ switch (args[0]) {
     else if (process.env.SCENARIO === "malformed") console.log('{"models":false}');
     else if (process.env.SCENARIO === "nonzero") process.exitCode = 8;
     else console.log(JSON.stringify({ models: [
-      { provider: "mock", selector: "mock/thinker", name: "Thinker", reasoning: true, thinking: ["max", "medium", "medium", "new-level"] },
+      { provider: "mock", selector: "mock/thinker", name: "Thinker", reasoning: true, thinking: ["max", "medium", "medium", "high", "low", "xhigh", "new-level"] },
       { provider: "mock", selector: "mock/basic", name: "Basic", reasoning: false },
     ] }));
     break;
   case "config":
-    console.log(JSON.stringify({ value: args[2] === "modelRoles" ? { default: "mock/thinker" } : "high" }));
+    console.log(JSON.stringify({ value: args[2] === "modelRoles" ? { default: "mock/thinker" } : "xhigh" }));
     break;
   default: process.exitCode = 3;
 }
@@ -124,7 +124,7 @@ switch (args[0]) {
     const [first, ...models] = snapshot.models;
     expect(first?.slug).toBe("default");
     const custom = models.find((model) => model.slug === "mock/custom");
-    expect(custom?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+    const descriptor = {
       id: "thinking",
       type: "select",
       role: "reasoning",
@@ -134,18 +134,20 @@ switch (args[0]) {
         { id: "minimal", label: "Minimal" },
         { id: "low", label: "Low" },
         { id: "medium", label: "Medium" },
-        { id: "high", label: "High", isDefault: true },
-        { id: "xhigh", label: "Extra High" },
+        { id: "high", label: "High" },
+        { id: "xhigh", label: "Extra High", isDefault: true },
         { id: "max", label: "Max" },
       ],
-    });
+    };
+    expect(first?.capabilities?.optionDescriptors).toMatchObject([descriptor]);
+    expect(custom?.capabilities?.optionDescriptors).toMatchObject([descriptor]);
     if (scenario === "catalog") {
       const [thinker, basic] = models;
       expect(thinker).toMatchObject({ slug: "mock/thinker", subProvider: "mock" });
-      expect(first?.capabilities).toEqual(thinker?.capabilities);
-      expect(thinker?.capabilities?.optionDescriptors?.[0]).toMatchObject({
-        options: [{ id: "off" }, { id: "auto" }, { id: "medium", isDefault: true }, { id: "max" }],
-      });
+      expect(first?.name).toBe("Default (Thinker)");
+      expect(thinker?.capabilities?.optionDescriptors).toMatchObject([
+        { ...descriptor, options: descriptor.options.filter((option) => option.id !== "minimal") },
+      ]);
       expect(basic?.capabilities?.optionDescriptors).toEqual([]);
     }
   }).pipe(Effect.provide(NodeServices.layer)),

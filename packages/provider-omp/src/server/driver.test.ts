@@ -1,10 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -75,5 +76,95 @@ else console.log('{"value":null}');
     expect(
       yield* Effect.flip(instance.textGeneration.generateTranscriptionPostProcessing({} as never)),
     ).toMatchObject({ operation: "generateTranscriptionPostProcessing" });
+  }).pipe(Effect.provide(services)),
+);
+
+it.live("isolates ambient credentials on both the passive and ACP paths of each instance", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const agentDirectory = path.join(cwd, "omp-agent");
+    const inherited = yield* HostProcess.Environment;
+    const hostPath = inherited.PATH ?? inherited.Path;
+    const host = {
+      ...inherited,
+      PATH: hostPath,
+      PI_CODING_AGENT_DIR: agentDirectory,
+      OPENAI_API_KEY: "host-openai",
+      ANTHROPIC_API_KEY: "host-anthropic",
+      OMP_PROFILE: "host-profile",
+    };
+    const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      cwd,
+    });
+    for (const configured of [false, true]) {
+      const name = configured ? "configured-omp" : "unconfigured-omp";
+      const log = path.join(cwd, name + ".log");
+      const binaryPath = writeFakeCli({
+        directory: cwd,
+        name,
+        env: { OMP_ENV_LOG: log },
+        source: String.raw`
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [command] = process.argv.slice(2);
+const { OPENAI_API_KEY, ANTHROPIC_API_KEY, OMP_PROFILE, PI_CODING_AGENT_DIR } = process.env;
+const PATH = process.env.PATH ?? process.env.Path;
+appendFileSync(process.env.OMP_ENV_LOG, [command, OPENAI_API_KEY, ANTHROPIC_API_KEY, OMP_PROFILE, PI_CODING_AGENT_DIR, PATH].join("|") + "\n");
+if (command === "--version") console.log("omp/19.3.0");
+else if (command === "models") console.log('{"models":[{"provider":"mock","selector":"mock/fast","name":"Fast"}]}');
+else if (command === "config") console.log('{"value":null}');
+else if (command === "acp") {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result = method === "initialize" ? { protocolVersion: 1 }
+      : method === "session/new" ? { sessionId: "omp-session" } : {};
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  }
+}
+`,
+      });
+      const instanceId = ProviderInstanceId.make(name);
+      yield* Effect.gen(function* () {
+        const instance = yield* OmpDriver.create({
+          instanceId,
+          displayName: undefined,
+          config: { ...OmpDriver.defaultConfig(), binaryPath },
+          enabled: true,
+          environment: configured
+            ? [
+                { name: "OPENAI_API_KEY", value: "instance-openai", sensitive: true },
+                { name: "ANTHROPIC_API_KEY", value: "instance-anthropic", sensitive: true },
+                { name: "OMP_PROFILE", value: "instance-profile", sensitive: false },
+              ]
+            : [],
+        });
+        expect((yield* instance.snapshot.refresh).status).toBe("ready");
+        const threadId = ThreadId.make(name);
+        const modelSelection = { instanceId, model: "default" };
+        const session = yield* instance.orchestrationAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(name),
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+      }).pipe(Effect.provideService(HostProcess.Environment, host), Effect.scoped);
+      const expected = [
+        ...(configured
+          ? ["instance-openai", "instance-anthropic", "instance-profile"]
+          : ["", "", ""]),
+        agentDirectory,
+        hostPath,
+      ].join("|");
+      const invocations = (yield* fs.readFileString(log)).trimEnd().split("\n");
+      expect([...new Set(invocations)].sort()).toEqual(
+        ["--version", "acp", "config", "models"].map((command) => `${command}|${expected}`),
+      );
+    }
   }).pipe(Effect.provide(services)),
 );

@@ -67,12 +67,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/set_config_option":
       record(params);
-      if (params.configId === "model") model = params.value;
+      if (params.configId === "model") {
+        model = params.value;
+        thinking = "high";
+      }
       if (params.configId === "thinking") thinking = params.value;
       wire({ id, result: { configOptions: configOptions() } });
       break;
     case "session/prompt":
       prompt = id;
+      if (params.prompt.some((block) => block.text?.includes("use-default"))) {
+        chunk("agent_message_chunk", model + ":" + thinking);
+        finish("end_turn");
+        break;
+      }
       chunk("agent_thought_chunk", "Thinking through the test");
       chunk("agent_message_chunk", "Streaming reply");
       if (params.prompt.some((block) => block.text?.includes("interrupt-me"))) break;
@@ -164,7 +172,7 @@ it.live("streams, translates native requests, interrupts and resumes OMP session
         tools: { supportsMcpTools: true },
       });
       const now = yield* DateTime.now;
-      const turn = (ordinal: number, text: string) =>
+      const turn = (ordinal: number, text: string, selection = modelSelection) =>
         session.startTurn({
           appThread: {
             createdBy: "user",
@@ -173,7 +181,7 @@ it.live("streams, translates native requests, interrupts and resumes OMP session
             projectId: ProjectId.make("omp-project"),
             title: "OMP",
             providerInstanceId: instanceId,
-            modelSelection,
+            modelSelection: selection,
             runtimeMode: runtimePolicy.runtimeMode,
             interactionMode: "default",
             branch: null,
@@ -203,7 +211,7 @@ it.live("streams, translates native requests, interrupts and resumes OMP session
             text,
             attachments: [],
           },
-          modelSelection,
+          modelSelection: selection,
           runtimePolicy,
         });
       yield* turn(1, "hello");
@@ -264,6 +272,25 @@ it.live("streams, translates native requests, interrupts and resumes OMP session
         );
       });
       expect(stopped).toMatchObject({ _tag: "Some", value: { status: "interrupted" } });
+
+      yield* turn(3, "use-default", {
+        instanceId,
+        model: "default",
+        options: [{ id: "thinking", value: "minimal" }],
+      });
+      const defaultEvents = yield* session.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      expect(defaultEvents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "message.updated",
+            message: expect.objectContaining({ text: "mock/base:high" }),
+          }),
+          expect.objectContaining({ type: "turn.terminal", status: "completed" }),
+        ]),
+      );
     }).pipe(Effect.scoped);
     for (const mode of ["auto-accept-edits", "full-access"] as const) {
       yield* Effect.scoped(
@@ -279,6 +306,8 @@ it.live("streams, translates native requests, interrupts and resumes OMP session
     expect(log).toContain('["acp","--approval-mode=yolo","--offline"]');
     expect(log).toContain('"configId":"model","value":"mock/fast"');
     expect(log).toContain('"configId":"thinking","value":"low"');
+    expect(log).not.toContain('"configId":"model","value":"default"');
+    expect(log).not.toContain('"configId":"thinking","value":"minimal"');
     expect(log).toContain('"optionId":"native-allow"');
     expect(log).toContain('"optionId":"native-reject"');
     expect(log).toContain('"q0__other":"free text"');

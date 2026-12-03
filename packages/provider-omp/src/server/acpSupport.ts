@@ -1,6 +1,7 @@
 import {
   type ModelSelection,
   type OrchestrationV2UserInputQuestion,
+  type ProviderInstanceEnvironment,
   ProviderDriverKind,
   type RuntimeMode,
   TrimmedNonEmptyString,
@@ -11,6 +12,7 @@ import type {
   AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 import { acpPermissionDisposition } from "@t3tools/provider-acp/server/clientPolicy";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -58,6 +60,81 @@ export const OMP_THINKING_LABELS = {
   max: "Max",
 } as const;
 
+const OMP_HOST_CREDENTIAL_ENV = {
+  ELECTRON_RUN_AS_NODE: true,
+  OPENAI_API_KEY: true,
+  OPENAI_BASE_URL: true,
+  ANTHROPIC_API_KEY: true,
+  ANTHROPIC_OAUTH_TOKEN: true,
+  ANTHROPIC_AUTH_TOKEN: true,
+  ANTHROPIC_FOUNDRY_API_KEY: true,
+  ANTHROPIC_BASE_URL: true,
+  ANTHROPIC_CUSTOM_HEADERS: true,
+  ANTHROPIC_SEARCH_API_KEY: true,
+  CLAUDE_CODE_USE_FOUNDRY: true,
+  FOUNDRY_BASE_URL: true,
+  GEMINI_API_KEY: true,
+  GOOGLE_API_KEY: true,
+  COPILOT_GITHUB_TOKEN: true,
+  AZURE_OPENAI_API_KEY: true,
+  GROQ_API_KEY: true,
+  CEREBRAS_API_KEY: true,
+  XAI_API_KEY: true,
+  OPENROUTER_API_KEY: true,
+  KILO_API_KEY: true,
+  MISTRAL_API_KEY: true,
+  ZAI_API_KEY: true,
+  UMANS_AI_CODING_PLAN_API_KEY: true,
+  ABLITERATION_API_KEY: true,
+  KIRO_API_KEY: true,
+  MINIMAX_API_KEY: true,
+  OPENCODE_API_KEY: true,
+  CURSOR_ACCESS_TOKEN: true,
+  CLINE_API_KEY: true,
+  COMMAND_CODE_API_KEY: true,
+  CHARM_HYPER_API_KEY: true,
+  AI_GATEWAY_API_KEY: true,
+  STEPFUN_API_KEY: true,
+  HELMCODE_API_KEY: true,
+  WAFER_SERVERLESS_API_KEY: true,
+  YOLO_AUTO_API_KEY: true,
+  SINGULARITYAPI_DEV_API_KEY: true,
+  SINGULARITYAPI_TECH_API_KEY: true,
+  ARKANECLOUD_API_KEY: true,
+  SCW_SECRET_KEY: true,
+  OTARI_API_KEY: true,
+  AWS_ACCESS_KEY_ID: true,
+  AWS_SECRET_ACCESS_KEY: true,
+  AWS_SESSION_TOKEN: true,
+  AWS_PROFILE: true,
+  GOOGLE_APPLICATION_CREDENTIALS: true,
+  EXA_API_KEY: true,
+  BRAVE_API_KEY: true,
+  PERPLEXITY_API_KEY: true,
+  PERPLEXITY_COOKIES: true,
+  TAVILY_API_KEY: true,
+  TINYFISH_API_KEY: true,
+  KEENABLE_API_KEY: true,
+  SOFYA_API_KEY: true,
+  FIRECRAWL_API_KEY: true,
+  TYPESAFE_API_KEY: true,
+  OMP_PROFILE: true,
+} as const;
+
+export const mergeOmpInstanceEnvironment = Effect.fn("mergeOmpInstanceEnvironment")(function* (
+  instanceEnvironment: ProviderInstanceEnvironment | undefined,
+  hostEnvironment: NodeJS.ProcessEnv,
+) {
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const sanitizedHostEnv = { ...hostEnvironment };
+  for (const name of Object.keys(sanitizedHostEnv)) {
+    if (Object.hasOwn(OMP_HOST_CREDENTIAL_ENV, windows ? name.toUpperCase() : name)) {
+      delete sanitizedHostEnv[name];
+    }
+  }
+  return yield* mergeProviderInstanceEnvironment(instanceEnvironment, sanitizedHostEnv);
+});
+
 const RUNTIME_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 export const resolveOmpBinaryPath = Effect.fn("resolveOmpBinaryPath")(function* (
@@ -87,9 +164,8 @@ export const resolveOmpBinaryPath = Effect.fn("resolveOmpBinaryPath")(function* 
     .filter((name) => RUNTIME_VERSION.test(name))
     .sort((a, b) => compareSemverVersions(b, a))) {
     const directory = path.join(runtimeRoot, version);
-    const executable = path.join(directory, "bin", "omp");
-    const stat = yield* fs.stat(executable).pipe(Effect.option);
-    if (Option.isNone(stat) || stat.value.type !== "File") continue;
+    const executable = path.resolve(directory, "bin", "omp");
+    if ((yield* resolveCommandPath(executable, { env: environment })) === null) continue;
     const complete = yield* fs
       .stat(path.join(directory, ".install-complete.json"))
       .pipe(Effect.option);

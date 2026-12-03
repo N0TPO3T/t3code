@@ -10,7 +10,6 @@ import {
   type ProviderAdapterDriver,
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -29,6 +28,7 @@ import {
   applyOmpModelSelection,
   extractOmpElicitationForm,
   makeOmpAcpRuntime,
+  mergeOmpInstanceEnvironment,
   ompPermissionDisposition,
   OMP_DRIVER_KIND,
   OMP_MODEL_CONFIG_ID,
@@ -94,7 +94,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* ({
 
 const create = Effect.fn("OmpAdapterV2Driver.create")(
   function* (input: ProviderAdapterDriverCreateInput<OmpSettings>) {
-    const environment = yield* mergeProviderInstanceEnvironment(
+    const environment = yield* mergeOmpInstanceEnvironment(
       input.environment,
       yield* HostProcess.Environment,
     );

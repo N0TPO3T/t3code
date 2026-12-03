@@ -72,6 +72,21 @@ describe("customModelEditor.logic", () => {
     ]);
   });
 
+  it("keeps OMP's reasoning role and all eight thinking choices after saving and reopening", () => {
+    const [preset] = DESCRIPTOR_PRESETS_BY_KIND[ProviderDriverKind.make("omp")] ?? [];
+    if (!preset) throw new Error("Missing OMP Thinking preset");
+    const definition = definitionFromDraft(
+      draft({ descriptors: [descriptorFromPreset(resolveDescriptorPreset(preset))] }),
+    );
+    const levels = ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const [saved] = definition.capabilities?.optionDescriptors ?? [];
+    expect(saved).toMatchObject({ id: "thinking", type: "select", role: "reasoning" });
+    expect(saved?.type === "select" && saved.options.map(({ id }) => id)).toEqual(levels);
+    const [reopened] = draftFromDefinition(definition).descriptors;
+    expect(reopened?.role).toBe("reasoning");
+    expect(reopened?.choices.map(({ id }) => id)).toEqual(levels);
+  });
+
   it("preserves the current choice when it differs from the built-in default", () => {
     const descriptors = descriptorsFromCapabilities(
       {

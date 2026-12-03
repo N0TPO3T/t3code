@@ -14,6 +14,7 @@ import {
   buildOmpAcpArgs,
   extractOmpElicitationForm,
   extractOmpProbeConfigArgs,
+  mergeOmpInstanceEnvironment,
   resolveOmpBinaryPath,
   resolveOmpLaunchArgs,
 } from "./acpSupport.ts";
@@ -43,6 +44,7 @@ it.effect(
       for (const version of ["19.3.0", "19.4.0", "19.4.1", "19.4.1-rc.11", "junk"]) {
         yield* fs.makeDirectory(path.dirname(binary(version)), { recursive: true });
         yield* fs.writeFileString(binary(version), "");
+        yield* fs.chmod(binary(version), 0o755);
       }
       expect(yield* resolve("omp")).toBe(binary("19.4.1"));
       for (const version of ["19.3.0", "19.4.0"]) {
@@ -50,13 +52,86 @@ it.effect(
       }
       expect(yield* resolve("")).toBe(binary("19.4.0"));
       const pathOmp = binary("junk");
-      yield* fs.chmod(pathOmp, 0o755);
       expect(yield* resolve("omp", path.dirname(pathOmp))).toBe(pathOmp);
       expect(yield* resolve("  ~/not-installed  ", path.dirname(pathOmp))).toBe(
         path.join(home, "not-installed"),
       );
       expect(yield* resolve(binary("19.3.0"), path.dirname(pathOmp))).toBe(binary("19.3.0"));
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(HostProcess.Platform.defaultValue() === "win32" ? [] : ["Orca"])(
+  "skips a damaged %s install and accepts an executable symlink",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = path.join(
+        home,
+        "Library",
+        "Application Support",
+        "orca",
+        "agent-runtimes",
+        "omp",
+      );
+      for (const version of ["19.3.0", "19.4.0", "19.4.1"]) {
+        const install = path.join(root, version);
+        yield* fs.makeDirectory(path.join(install, "bin"), { recursive: true });
+        yield* fs.writeFileString(path.join(install, ".install-complete.json"), "{}");
+      }
+      const good = path.join(root, "19.3.0", "bin", "omp");
+      const broken = path.join(root, "19.4.1", "bin", "omp");
+      const link = path.join(root, "19.4.0", "bin", "omp");
+      yield* fs.writeFileString(good, "");
+      yield* fs.chmod(good, 0o755);
+      yield* fs.writeFileString(broken, "");
+      yield* fs.chmod(broken, 0o644);
+      const resolve = resolveOmpBinaryPath("", {}).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+      expect(yield* resolve).toBe(good);
+      yield* fs.symlink(good, link);
+      expect(yield* resolve).toBe(link);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "strips ambient OMP credentials case-insensitively on Windows before instance overlay",
+  () =>
+    Effect.gen(function* () {
+      const baseline = {
+        Path: "C:\\bin",
+        HOME: "C:\\home",
+        USER: "omp-user",
+        SHELL: "shell",
+        TMPDIR: "C:\\temp",
+        PI_CODING_AGENT_DIR: "C:\\agent",
+        PI_PACKAGE_DIR: "C:\\packages",
+      };
+      const host = {
+        ...baseline,
+        OpenAI_Api_Key: "host-openai",
+        ANTHROPIC_API_KEY: "host-anthropic",
+        omp_profile: "host-profile",
+        Electron_Run_As_Node: "1",
+      };
+      const first = yield* mergeOmpInstanceEnvironment([], host);
+      const second = yield* mergeOmpInstanceEnvironment(
+        [
+          { name: "openai_api_key", value: "instance-openai", sensitive: true },
+          { name: "omp_profile", value: "instance-profile", sensitive: false },
+        ],
+        host,
+      );
+      expect(first).toEqual(baseline);
+      expect(second).toEqual({
+        ...baseline,
+        OPENAI_API_KEY: "instance-openai",
+        OMP_PROFILE: "instance-profile",
+      });
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
 );
 
 it("passes extension arguments as tokens and forwards only config overlays to passive commands", () => {
