@@ -170,7 +170,9 @@ export function resolveDescriptorPreset(
   };
 }
 
-export function choiceFromPreset(choice: {
+export const CUSTOM_ID_VALUE = "__custom__";
+
+function choiceFromPreset(choice: {
   id: string;
   label: string;
   isDefault?: boolean;
@@ -178,15 +180,28 @@ export function choiceFromPreset(choice: {
   return { key: newEditorKey(), id: choice.id, label: choice.label, isDefault: !!choice.isDefault };
 }
 
-export function descriptorFromPreset(preset: DescriptorPreset): EditorDescriptor {
+export function descriptorFromPreset(
+  preset: DescriptorPreset,
+  key = newEditorKey(),
+): EditorDescriptor {
   return {
-    key: newEditorKey(),
+    key,
     type: preset.type,
     id: preset.id,
     label: preset.label,
     ...(preset.role === undefined ? {} : { role: preset.role }),
     choices: (preset.choices ?? []).map(choiceFromPreset),
   };
+}
+
+export function applyPresetIdToDescriptor(
+  descriptor: EditorDescriptor,
+  value: string | null,
+  presets: ReadonlyArray<DescriptorPreset>,
+): EditorDescriptor {
+  if (value === CUSTOM_ID_VALUE) return { ...descriptor, id: "", role: undefined };
+  const preset = presets.find((candidate) => candidate.id === value);
+  return preset ? descriptorFromPreset(preset, descriptor.key) : descriptor;
 }
 
 export function emptyEditorDescriptor(): EditorDescriptor {

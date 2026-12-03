@@ -2,12 +2,15 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProviderDriverKind, type ModelCapabilities } from "@t3tools/contracts";
 
 import {
+  applyPresetIdToDescriptor,
+  CUSTOM_ID_VALUE,
   DESCRIPTOR_PRESETS_BY_KIND,
   descriptorFromPreset,
   resolveDescriptorPreset,
   definitionFromDraft,
   descriptorsFromCapabilities,
   draftFromDefinition,
+  emptyEditorDescriptor,
   validateDraft,
   type CustomModelDraft,
 } from "./customModelEditor.logic";
@@ -72,19 +75,38 @@ describe("customModelEditor.logic", () => {
     ]);
   });
 
-  it("keeps OMP's reasoning role and all eight thinking choices after saving and reopening", () => {
+  it("keeps OMP's reasoning role and all eight thinking choices from either preset control", () => {
     const [preset] = DESCRIPTOR_PRESETS_BY_KIND[ProviderDriverKind.make("omp")] ?? [];
     if (!preset) throw new Error("Missing OMP Thinking preset");
-    const definition = definitionFromDraft(
-      draft({ descriptors: [descriptorFromPreset(resolveDescriptorPreset(preset))] }),
-    );
+    const resolved = resolveDescriptorPreset(preset);
+    const empty = emptyEditorDescriptor();
+    const selected = applyPresetIdToDescriptor(empty, "thinking", [resolved]);
+    expect(selected.key).toBe(empty.key);
     const levels = ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"];
+    for (const descriptor of [descriptorFromPreset(resolved), selected]) {
+      const definition = definitionFromDraft(draft({ descriptors: [descriptor] }));
+      const [saved] = definition.capabilities?.optionDescriptors ?? [];
+      expect(saved).toMatchObject({ id: "thinking", type: "select", role: "reasoning" });
+      expect(saved?.type === "select" && saved.options.map(({ id }) => id)).toEqual(levels);
+      const [reopened] = draftFromDefinition(definition).descriptors;
+      expect(reopened?.role).toBe("reasoning");
+      expect(reopened?.choices.map(({ id }) => id)).toEqual(levels);
+    }
+  });
+
+  it("clears a preset role when switching the Option id control back to Custom", () => {
+    const [preset] = DESCRIPTOR_PRESETS_BY_KIND[ProviderDriverKind.make("omp")] ?? [];
+    if (!preset) throw new Error("Missing OMP Thinking preset");
+    const resolved = resolveDescriptorPreset(preset);
+    const thinking = applyPresetIdToDescriptor(emptyEditorDescriptor(), "thinking", [resolved]);
+    const custom = applyPresetIdToDescriptor(thinking, CUSTOM_ID_VALUE, [resolved]);
+    expect(custom).toMatchObject({ id: "", role: undefined });
+    const definition = definitionFromDraft(
+      draft({ descriptors: [{ ...custom, id: "my-option" }] }),
+    );
     const [saved] = definition.capabilities?.optionDescriptors ?? [];
-    expect(saved).toMatchObject({ id: "thinking", type: "select", role: "reasoning" });
-    expect(saved?.type === "select" && saved.options.map(({ id }) => id)).toEqual(levels);
-    const [reopened] = draftFromDefinition(definition).descriptors;
-    expect(reopened?.role).toBe("reasoning");
-    expect(reopened?.choices.map(({ id }) => id)).toEqual(levels);
+    expect(saved).toMatchObject({ id: "my-option", type: "select" });
+    expect(saved).not.toHaveProperty("role");
   });
 
   it("preserves the current choice when it differs from the built-in default", () => {

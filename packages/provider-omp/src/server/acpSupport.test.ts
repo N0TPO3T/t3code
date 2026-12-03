@@ -109,9 +109,21 @@ it.effect(
         TMPDIR: "C:\\temp",
         PI_CODING_AGENT_DIR: "C:\\agent",
         PI_PACKAGE_DIR: "C:\\packages",
+        https_proxy: "http://proxy.invalid",
+        t3code_omp_probe_timeout_ms: "12000",
+        lc_messages: "en_US.UTF-8",
+        xdg_config_home: "C:\\config",
+        SystemRoot: "C:\\Windows",
       };
       const host = {
         ...baseline,
+        Aws_Bearer_Token_Bedrock: "host-bedrock",
+        DeepSeek_Api_Key: "host-deepseek",
+        KIMI_API_KEY: "host-kimi",
+        MOONSHOT_API_KEY: "host-moonshot",
+        GOOGLE_CLOUD_PROJECT: "host-project",
+        GOOGLE_CLOUD_LOCATION: "host-region",
+        CUSTOM_VENDOR_API_KEY: "host-custom",
         OpenAI_Api_Key: "host-openai",
         ANTHROPIC_API_KEY: "host-anthropic",
         omp_profile: "host-profile",
@@ -121,6 +133,7 @@ it.effect(
       const second = yield* mergeOmpInstanceEnvironment(
         [
           { name: "openai_api_key", value: "instance-openai", sensitive: true },
+          { name: "deepseek_api_key", value: "instance-deepseek", sensitive: true },
           { name: "omp_profile", value: "instance-profile", sensitive: false },
         ],
         host,
@@ -129,6 +142,7 @@ it.effect(
       expect(second).toEqual({
         ...baseline,
         OPENAI_API_KEY: "instance-openai",
+        DEEPSEEK_API_KEY: "instance-deepseek",
         OMP_PROFILE: "instance-profile",
       });
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),

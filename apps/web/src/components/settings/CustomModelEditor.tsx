@@ -10,11 +10,12 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
+  applyPresetIdToDescriptor,
+  CUSTOM_ID_VALUE,
   DESCRIPTOR_PRESETS_BY_KIND,
   type CustomModelDraft,
   type EditorChoice,
   type EditorDescriptor,
-  choiceFromPreset,
   definitionFromDraft,
   descriptorFromPreset,
   resolveDescriptorPreset,
@@ -25,7 +26,6 @@ import {
   validateDraft,
 } from "./customModelEditor.logic";
 
-const CUSTOM_ID_VALUE = "__custom__";
 const START_FROM_NONE = "__none__";
 
 interface CustomModelEditorProps {
@@ -105,20 +105,15 @@ export function CustomModelEditor({
 
   const applyPresetId = (descriptor: EditorDescriptor, value: string | null) => {
     if (value === null) return;
-    if (value === CUSTOM_ID_VALUE) {
-      updateDescriptor(descriptor.key, { id: "" });
-      return;
-    }
-    const preset = presets.find((candidate) => candidate.id === value);
-    if (!preset) return;
-    updateDescriptor(descriptor.key, {
-      id: preset.id,
-      label: preset.label,
-      type: preset.type,
-      choices: (preset.choices ?? []).map(choiceFromPreset),
-      currentBooleanValue: undefined,
-      description: undefined,
-    });
+    const next = applyPresetIdToDescriptor(descriptor, value, presets);
+    if (next === descriptor) return;
+    setError(null);
+    updateDraft((current) => ({
+      ...current,
+      descriptors: current.descriptors.map((option) =>
+        option.key === descriptor.key ? next : option,
+      ),
+    }));
   };
 
   const handleStartFrom = (slug: string | null) => {
@@ -249,7 +244,10 @@ export function CustomModelEditor({
         <Select
           value={descriptor.type}
           onValueChange={(value) =>
-            updateDescriptor(descriptor.key, { type: value === "boolean" ? "boolean" : "select" })
+            updateDescriptor(
+              descriptor.key,
+              value === "boolean" ? { type: "boolean", role: undefined } : { type: "select" },
+            )
           }
         >
           <SelectTrigger size="compact" className="w-24" aria-label={gt`Option type`}>

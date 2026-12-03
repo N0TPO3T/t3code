@@ -254,3 +254,28 @@ it("saves the custom model editor on Enter in text inputs without affecting IME 
     expect.objectContaining({ slug: "kept-model", name: "Renamed" }),
   ]);
 });
+
+it("saves OMP Thinking as reasoning when chosen from the Option id menu", async () => {
+  const onChange = vi.fn(async () => true);
+  const model = { slug: "custom-omp", name: "Custom OMP", capabilities: null };
+  await using screen = await render(
+    section({
+      driverKind: ProviderDriverKind.make("omp"),
+      models: [{ ...model, isCustom: true }],
+      customModels: [model],
+      onChange,
+    }),
+  );
+  await screen.getByRole("button", { name: "Edit custom-omp", exact: true }).click();
+  await screen.getByRole("button", { name: "Custom option", exact: true }).click();
+  await screen.getByRole("combobox", { name: "Option id", exact: true }).click();
+  await page.getByRole("option", { name: /thinking/i }).click();
+  await screen.getByRole("button", { name: "Save", exact: true }).click();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith([
+    expect.objectContaining({
+      capabilities: {
+        optionDescriptors: [expect.objectContaining({ id: "thinking", role: "reasoning" })],
+      },
+    }),
+  ]);
+});

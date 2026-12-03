@@ -2,6 +2,8 @@
 
 OMP is an opt-in built-in provider. Enable it in Providers, and use the binary from your `PATH`, an Orca-managed runtime on macOS, or an explicit path. Authentication remains in the OMP CLI (`omp login`); configure provider and tool API keys on the OMP instance to use them instead of the CLI credential store. T3's background health check does not start an ACP session. The passive catalog uses the host OMP configuration and forwards `--config` overlays; session-only flags such as `--profile` and `--preset` can change what the running agent offers.
 
+OMP instances inherit operational host variables such as `PATH`, `HOME`, and `PI_CODING_AGENT_DIR`, not ambient provider keys or profiles. Set account-specific variables in the instance's environment settings.
+
 ## Fork boundary
 
 `packages/provider-omp/` owns OMP settings, binary discovery, passive probes, ACP adaptation, and protocol tests. Shared ACP, Pi, ACP Registry, and orchestration code stay upstream.
@@ -17,6 +19,8 @@ Outside the provider package, the fork modifies:
 - `apps/server/src/provider/model-manifest.json`
 - `apps/server/src/provider/providerStatusCache.ts`
 - `apps/server/src/settingsSecrets.ts`
+- `apps/web/src/components/settings/CustomModelEditor.tsx`
+- `apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.tsx`
 - `apps/web/src/components/settings/customModelEditor.logic.test.ts`
 - `apps/web/src/components/settings/customModelEditor.logic.ts`

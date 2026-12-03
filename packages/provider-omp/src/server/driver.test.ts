@@ -87,13 +87,30 @@ it.live("isolates ambient credentials on both the passive and ACP paths of each 
     const agentDirectory = path.join(cwd, "omp-agent");
     const inherited = yield* HostProcess.Environment;
     const hostPath = inherited.PATH ?? inherited.Path;
-    const host = {
-      ...inherited,
-      PATH: hostPath,
-      PI_CODING_AGENT_DIR: agentDirectory,
+    const inheritedCredentials = {
+      AWS_BEARER_TOKEN_BEDROCK: "host-bedrock",
+      DEEPSEEK_API_KEY: "host-deepseek",
+      KIMI_API_KEY: "host-kimi",
+      MOONSHOT_API_KEY: "host-moonshot",
+      GOOGLE_CLOUD_PROJECT: "host-project",
+      GOOGLE_CLOUD_LOCATION: "host-region",
       OPENAI_API_KEY: "host-openai",
       ANTHROPIC_API_KEY: "host-anthropic",
       OMP_PROFILE: "host-profile",
+      CUSTOM_VENDOR_API_KEY: "host-custom",
+    };
+    const operational = {
+      PATH: hostPath,
+      HOME: cwd,
+      PI_CODING_AGENT_DIR: agentDirectory,
+      HTTPS_PROXY: "http://proxy.invalid",
+      T3CODE_OMP_PROBE_TIMEOUT_MS: "12000",
+    };
+    const names = [...Object.keys(inheritedCredentials), ...Object.keys(operational)];
+    const host = {
+      ...inherited,
+      ...inheritedCredentials,
+      ...operational,
     };
     const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
       runtimeMode: "approval-required",
@@ -106,14 +123,13 @@ it.live("isolates ambient credentials on both the passive and ACP paths of each 
       const binaryPath = writeFakeCli({
         directory: cwd,
         name,
-        env: { OMP_ENV_LOG: log },
+        env: { OMP_ENV_LOG: log, OMP_TEST_ENV_NAMES: names.join(",") },
         source: String.raw`
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const [command] = process.argv.slice(2);
-const { OPENAI_API_KEY, ANTHROPIC_API_KEY, OMP_PROFILE, PI_CODING_AGENT_DIR } = process.env;
-const PATH = process.env.PATH ?? process.env.Path;
-appendFileSync(process.env.OMP_ENV_LOG, [command, OPENAI_API_KEY, ANTHROPIC_API_KEY, OMP_PROFILE, PI_CODING_AGENT_DIR, PATH].join("|") + "\n");
+const observed = process.env.OMP_TEST_ENV_NAMES.split(",").map((name) => process.env[name] ?? "");
+appendFileSync(process.env.OMP_ENV_LOG, [command, ...observed].join("|") + "\n");
 if (command === "--version") console.log("omp/19.3.0");
 else if (command === "models") console.log('{"models":[{"provider":"mock","selector":"mock/fast","name":"Fast"}]}');
 else if (command === "config") console.log('{"value":null}');
@@ -136,11 +152,7 @@ else if (command === "acp") {
           config: { ...OmpDriver.defaultConfig(), binaryPath },
           enabled: true,
           environment: configured
-            ? [
-                { name: "OPENAI_API_KEY", value: "instance-openai", sensitive: true },
-                { name: "ANTHROPIC_API_KEY", value: "instance-anthropic", sensitive: true },
-                { name: "OMP_PROFILE", value: "instance-profile", sensitive: false },
-              ]
+            ? [{ name: "DEEPSEEK_API_KEY", value: "instance-deepseek", sensitive: true }]
             : [],
         });
         expect((yield* instance.snapshot.refresh).status).toBe("ready");
@@ -155,11 +167,10 @@ else if (command === "acp") {
         yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
       }).pipe(Effect.provideService(HostProcess.Environment, host), Effect.scoped);
       const expected = [
-        ...(configured
-          ? ["instance-openai", "instance-anthropic", "instance-profile"]
-          : ["", "", ""]),
-        agentDirectory,
-        hostPath,
+        ...Object.keys(inheritedCredentials).map((name) =>
+          configured && name === "DEEPSEEK_API_KEY" ? "instance-deepseek" : "",
+        ),
+        ...Object.values(operational),
       ].join("|");
       const invocations = (yield* fs.readFileString(log)).trimEnd().split("\n");
       expect([...new Set(invocations)].sort()).toEqual(
