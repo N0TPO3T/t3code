@@ -21,6 +21,7 @@ export function GitScmFileList({
   scope,
   entries,
   disabled,
+  disableAll = false,
   selected,
   onSelect,
   onChange,
@@ -30,6 +31,7 @@ export function GitScmFileList({
   scope: ScmDiffScope;
   entries: readonly ScmFileEntry[];
   disabled: boolean;
+  disableAll?: boolean;
   selected: ScmSelection | null;
   onSelect: (selection: ScmSelection) => void;
   onChange: (selection: ScmSelection) => void;
@@ -57,7 +59,7 @@ export function GitScmFileList({
         <Button
           size="micro"
           variant="ghost"
-          disabled={disabled || entries.length === 0}
+          disabled={disabled || disableAll || entries.length === 0}
           onClick={onAll}
         >
           {staged ? <T>Unstage all</T> : <T>Stage all</T>}

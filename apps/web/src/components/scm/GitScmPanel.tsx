@@ -108,8 +108,9 @@ function ConnectedGitScmPanel(
   const stagedCount = status?.staged.length ?? 0;
   const unstagedCount = status?.unstaged.length ?? 0;
   const stageAll = stagedCount === 0 && unstagedCount > 0;
+  const hasConflicts = status?.hasConflicts === true;
   const commitDisabled =
-    writesDisabled || stagedCount + unstagedCount === 0 || message.trim() === "";
+    writesDisabled || hasConflicts || stagedCount + unstagedCount === 0 || message.trim() === "";
   const pushDisabled = writesDisabled || status?.hasPrimaryRemote !== true || status.isDetached;
   const activeSelection =
     selected !== null && status?.[selected.scope].some((entry) => entry.path === selected.path)
@@ -297,7 +298,7 @@ function ConnectedGitScmPanel(
                 </T>
               </p>
             ) : null}
-            {status.hasConflicts ? (
+            {hasConflicts ? (
               <p className="text-xs text-warning-foreground">
                 <T>Resolve merge conflicts before committing.</T>
               </p>
@@ -323,6 +324,7 @@ function ConnectedGitScmPanel(
               scope="unstaged"
               entries={status.unstaged}
               disabled={writesDisabled}
+              disableAll={hasConflicts}
               selected={activeSelection}
               onSelect={setSelected}
               onChange={changeFile}

@@ -7,7 +7,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import { assertCheckoutIdle } from "../git/sharedCheckoutGuard.ts";
+import { assertCheckoutIdle, busyThreadsInCheckout } from "../git/sharedCheckoutGuard.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as GitVcs from "../vcs/GitVcsDriver.ts";
@@ -41,6 +41,7 @@ const emptyStatus: C.ScmStatus = {
 
 const diffLimit = 512 * 1024;
 const noRemote = () => new ScmConflict({ message: "No remote configured for this repository." });
+const conflictCommitMessage = "Resolve merge conflicts before committing.";
 const code = Schema.is(Schema.Literals(["A", "M", "D", "R", "C", "U", "T", "?"]));
 
 export function gitErrorDetail(error: GitCommandError | GitManagerError): string {
@@ -265,19 +266,16 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const safeUntrackedFile = Effect.fn("ScmService.safeUntrackedFile")(function* (
+  const assertSafeParent = Effect.fn("ScmService.assertSafeParent")(function* (
     root: string,
     file: string,
   ) {
     const absolute = path.join(root, file);
     const parent = path.dirname(absolute);
-    const realParent = yield* fs
-      .realPath(parent)
-      .pipe(
-        Effect.mapError(
-          () => new ScmNotFound({ message: "The file's parent directory no longer exists." }),
-        ),
-      );
+    const realParent = yield* fs.realPath(parent).pipe(
+      // A staged deletion can legitimately have no parent directory left on disk.
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(parent)),
+    );
     if (
       !contains(root, realParent) ||
       path.relative(realParent, parent) !== "" ||
@@ -287,6 +285,14 @@ const make = Effect.gen(function* () {
         message: "The file is outside the checkout or has a symbolic-link parent.",
       });
     }
+  });
+
+  const safeUntrackedFile = Effect.fn("ScmService.safeUntrackedFile")(function* (
+    root: string,
+    file: string,
+  ) {
+    yield* assertSafeParent(root, file);
+    const absolute = path.join(root, file);
     const stat = yield* fs
       .lstat(absolute)
       .pipe(
@@ -298,7 +304,7 @@ const make = Effect.gen(function* () {
         message: "Only untracked files and symbolic links are supported.",
       });
     }
-    return absolute;
+    return { absolute, isSymlink: stat.type === "SymbolicLink" };
   });
 
   const pushBranch = Effect.fn("ScmService.pushBranch")(function* (
@@ -321,6 +327,59 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const assertCanonicalCheckoutIdle = Effect.fn("ScmService.assertCanonicalCheckoutIdle")(
+    function* (operation: string, requestedCwd: string, cwd: string, root: string) {
+      yield* assertCheckoutIdle(operation, requestedCwd).pipe(
+        Effect.provideService(GitWorkflow.GitWorkflowService, workflow),
+        Effect.provideService(Project.ProjectService, projects),
+        Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+      );
+      const [projectSnapshot, threadSnapshot] = yield* Effect.all(
+        [projects.snapshot, threads.getShellSnapshot({})],
+        { concurrency: 2 },
+      );
+      const canonical = (directory: string) =>
+        fs.realPath(directory).pipe(Effect.orElseSucceed(() => directory));
+      const checkoutPaths = [root, cwd];
+      const inCheckout = Effect.fn("ScmService.inCheckout")(function* (directory: string) {
+        const realPath = yield* canonical(directory);
+        if (checkoutPaths.includes(realPath)) return true;
+        if (!contains(root, realPath)) return false;
+        // A subfolder shares this checkout unless it is a separate nested repository.
+        const repo = yield* workflow.repositoryRoot(realPath);
+        return repo !== null && (yield* canonical(repo)) === root;
+      });
+      const projectIds = new Set(
+        yield* Effect.filter(
+          projectSnapshot.projects,
+          (project) => inCheckout(project.workspaceRoot),
+          {
+            concurrency: 8,
+          },
+        ).pipe(Effect.map((matches) => matches.map(({ id }) => id))),
+      );
+      const occupants = yield* Effect.forEach(
+        [...threadSnapshot.threads, ...threadSnapshot.archivedThreads].filter(
+          (thread) => thread.activityRunStatus != null,
+        ),
+        (thread) =>
+          thread.worktreePath === null
+            ? Effect.succeed(thread)
+            : inCheckout(thread.worktreePath).pipe(
+                Effect.map((sameCheckout) =>
+                  sameCheckout ? { ...thread, worktreePath: root } : thread,
+                ),
+              ),
+        { concurrency: 8 },
+      );
+      const busy = busyThreadsInCheckout({ checkoutPaths, projectIds, threads: occupants });
+      if (busy.length === 0) return;
+      const titles = [...new Map(busy.map((thread) => [thread.id, thread.title])).values()];
+      return yield* new ScmConflict({
+        message: `Checkout in use by ${titles.map((title) => `'${title}'`).join(", ")}. Wait for active runs to finish before switching branches.`,
+      });
+    },
+  );
   const branchMutation = Effect.fn("ScmService.branchMutation")(function* (
     input: typeof C.ScmBranchInput.Type,
     create: boolean,
@@ -332,11 +391,7 @@ const make = Effect.gen(function* () {
     const { cwd, root } = yield* requireRepo(input.cwd);
     const operation = create ? "scm.createBranch" : "scm.switchBranch";
     // These two workflow methods already acquire the checkout lease; it is not reentrant.
-    yield* assertCheckoutIdle(operation, cwd).pipe(
-      Effect.provideService(GitWorkflow.GitWorkflowService, workflow),
-      Effect.provideService(Project.ProjectService, projects),
-      Effect.provideService(ThreadManagement.ThreadManagementService, threads),
-    );
+    yield* assertCanonicalCheckoutIdle(operation, input.cwd, cwd, root);
     yield* (
       create
         ? workflow.createRef({ cwd: root, refName, switchRef: true })
@@ -353,37 +408,62 @@ const make = Effect.gen(function* () {
     getDiff: Effect.fn("ScmService.getDiff")(function* (input: typeof C.ScmDiffInput.Type) {
       const { root } = yield* requireRepo(input.cwd);
       yield* validatePaths([input.path]);
+      yield* assertSafeParent(root, input.path);
       const status = yield* readStatus(root);
       const entry = status[input.scope].find((entry) => entry.path === input.path);
       if (entry === undefined) return { diff: "", isBinary: false, isTruncated: false };
       const common = ["--no-color", "--no-ext-diff", "--no-textconv"];
       const options = { maxOutputBytes: diffLimit, appendTruncationMarker: true };
       const result = yield* readOnly(
-        entry.code === "?"
-          ? safeUntrackedFile(root, input.path).pipe(
-              Effect.flatMap((absolute) =>
-                run(root, ["diff", "--no-index", ...common, "--", "/dev/null", absolute], {
-                  ...options,
-                  allowNonZeroExit: true,
-                }),
-              ),
-            )
-          : run(
+        Effect.gen(function* () {
+          if (entry.code === "?") {
+            const { absolute, isSymlink } = yield* safeUntrackedFile(root, entry.path);
+            if (isSymlink) {
+              // Git's --no-index directory detection can follow a directory symlink. Read the
+              // link itself instead; its target is only a path string, never file contents.
+              const target = yield* fs
+                .readLink(absolute)
+                .pipe(
+                  Effect.mapError(
+                    () => new ScmConflict({ message: "Unable to read the symbolic link." }),
+                  ),
+                );
+              const displayTarget = target.replace(/[\r\n]/g, (newline) =>
+                newline === "\r" ? "\\r" : "\\n",
+              );
+              const displayPath = entry.path.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+              return {
+                stdout: `new file mode 120000\n--- /dev/null\n+++ b/${displayPath}\n@@ -0,0 +1 @@\n+${displayTarget}\n\\ No newline at end of file\n`,
+                stdoutTruncated: false,
+              };
+            }
+            const preview = yield* run(
               root,
-              [
-                "diff",
-                ...(input.scope === "staged" ? ["--cached"] : []),
-                ...common,
-                "--",
-                entry.path,
-                ...(entry.origPath === undefined ? [] : [entry.origPath]),
-              ],
-              options,
-            ),
+              ["diff", "--no-index", ...common, "--", "/dev/null", absolute],
+              {
+                ...options,
+                allowNonZeroExit: true,
+              },
+            );
+            if (preview.exitCode !== 0 && (preview.exitCode !== 1 || preview.stdout === "")) {
+              return yield* new ScmConflict({ message: "Unable to read the untracked diff." });
+            }
+            return preview;
+          }
+          return yield* run(
+            root,
+            [
+              "diff",
+              ...(input.scope === "staged" ? ["--cached"] : []),
+              ...common,
+              "--",
+              entry.path,
+              ...(entry.origPath === undefined ? [] : [entry.origPath]),
+            ],
+            options,
+          );
+        }),
       );
-      if (result.exitCode !== 0 && result.exitCode !== 1) {
-        return yield* new ScmConflict({ message: "Unable to read the untracked diff." });
-      }
       return {
         diff: result.stdout,
         isBinary: /^(?:Binary files .* differ|GIT binary patch)$/m.test(result.stdout),
@@ -403,7 +483,16 @@ const make = Effect.gen(function* () {
         input.cwd,
         Effect.fn("ScmService.stage")(function* (root) {
           const paths = input.paths ?? [];
-          if (!input.all) yield* validatePaths(paths);
+          if (input.all) {
+            const before = yield* readStatus(root);
+            if (before.hasConflicts) {
+              return yield* new ScmConflict({
+                message: "Resolve and stage conflicted files individually.",
+              });
+            }
+          } else {
+            yield* validatePaths(paths);
+          }
           yield* run(root, input.all ? ["add", "-A"] : ["add", "--", ...paths]);
           return yield* readStatus(root);
         }),
@@ -443,6 +532,7 @@ const make = Effect.gen(function* () {
           const status = yield* readStatus(root);
           const entries = new Map(status.unstaged.map((entry) => [entry.path, entry]));
           for (const file of input.paths) {
+            yield* assertSafeParent(root, file);
             const entry = entries.get(file);
             if (entry === undefined || entry.code === "U") {
               return yield* new ScmConflict({
@@ -461,14 +551,16 @@ const make = Effect.gen(function* () {
           }
           for (const file of new Set(input.paths)) {
             if (entries.get(file)?.code === "?") {
-              const absolute = yield* safeUntrackedFile(root, file);
-              yield* fs
-                .remove(absolute)
-                .pipe(
-                  Effect.mapError(
-                    () => new ScmConflict({ message: "Could not remove the untracked file." }),
-                  ),
-                );
+              const { absolute } = yield* safeUntrackedFile(root, file);
+              // Let Git recheck the literal path against its worktree and index. Never force
+              // nested repositories or ignored files; Git may report a skipped path as success.
+              yield* run(root, ["clean", "-f", "--", file]);
+              const remaining = yield* fs
+                .lstat(absolute)
+                .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+              if (remaining !== null) {
+                return yield* new ScmConflict({ message: "Could not remove the untracked file." });
+              }
             } else {
               yield* run(root, ["checkout", "--", file]);
             }
@@ -486,8 +578,13 @@ const make = Effect.gen(function* () {
               message: "Enter a commit message of at most 10,000 characters.",
             });
           }
+          const initial = yield* readStatus(root);
+          if (initial.hasConflicts)
+            return yield* new ScmConflict({ message: conflictCommitMessage });
           if (input.stageAll) yield* run(root, ["add", "-A"]);
-          const before = yield* readStatus(root);
+          const before = input.stageAll ? yield* readStatus(root) : initial;
+          if (before.hasConflicts)
+            return yield* new ScmConflict({ message: conflictCommitMessage });
           if (before.staged.length === 0)
             return yield* new ScmConflict({ message: "No staged changes to commit." });
           yield* run(root, ["commit", "-F", "-"], { stdin: message });

@@ -122,7 +122,7 @@ const changed: ScmFileEntry = { path: "next.txt", code: "M" };
 const untracked: ScmFileEntry = { path: "中文 & file.txt", code: "?" };
 const staged: ScmFileEntry = { path: "ready.txt", code: "A" };
 
-function simulateScm() {
+function simulateScm(initial: Partial<ScmStatus> = {}) {
   let status: ScmStatus = {
     isRepo: true,
     repoRoot: cwd,
@@ -137,6 +137,7 @@ function simulateScm() {
     staged: [staged],
     unstaged: [changed, untracked],
     hasConflicts: false,
+    ...initial,
   };
   const posts: Array<{ route: string; body: Record<string, unknown> }> = [];
   let statusReads = 0;
@@ -426,6 +427,33 @@ it("commits staged files only, keeps failed messages, reports a partial push, an
     "branch/switch",
     "branch/create",
   ]);
+});
+
+it("blocks bulk staging and commits while allowing explicit staging of a conflicted file", async () => {
+  using _workspace = scopedWorkspace();
+  const api = simulateScm({
+    hasConflicts: true,
+    staged: [],
+    unstaged: [{ path: "merge.txt", code: "U" }],
+  });
+  using _fetch = stubGlobal("fetch", api.fetch);
+  await using screen = await render(
+    <RegistryContext value={AtomRegistry.make()}>
+      <Workspace />
+    </RegistryContext>,
+  );
+  await screen.getByRole("textbox", { name: "Commit message" }).fill("Merge changes");
+  for (const name of ["Stage all & Commit", "Stage all & Push", "Stage all"]) {
+    const button = screen.getByRole("button", { name, exact: true });
+    await expect.element(button).toBeDisabled();
+    await button.click({ force: true });
+  }
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  expect(api.posts).toEqual([]);
+  const stageFile = screen.getByRole("button", { name: "Stage merge.txt", exact: true });
+  await expect.element(stageFile).toBeEnabled();
+  await stageFile.click();
+  expect(api.posts).toMatchObject([{ route: "stage", body: { paths: ["merge.txt"] } }]);
 });
 
 it("keeps SCM read-only while refreshing on revisions, mutations and focus return", async () => {
