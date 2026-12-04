@@ -190,20 +190,38 @@ const make = Effect.gen(function* () {
         return;
       }
     }
-    const expectedStatus = entry.id.startsWith("outbox:task_attention:")
+    const legacy = entry.id.startsWith("outbox:notice:") && !entry.questionId && !entry.gateId;
+    const expectedAttemptStatus = entry.id.startsWith("outbox:task_attention:")
       ? "needs_attention"
       : entry.id.startsWith("outbox:task_failed:")
         ? "failed"
         : undefined;
-    if (expectedStatus && entry.taskId) {
+    const gateRejected = entry.id.startsWith("outbox:gate_rejected:");
+    if (entry.taskId !== null && (expectedAttemptStatus || gateRejected || legacy)) {
       const task = yield* store.getTask(entry.taskId);
-      const attempt = Number(entry.id.slice(entry.id.lastIndexOf(":") + 1));
-      if (task.status !== expectedStatus || task.attempt !== attempt) {
+      let applicable: boolean;
+      if (expectedAttemptStatus) {
+        const attempt = Number(entry.id.slice(entry.id.lastIndexOf(":") + 1));
+        applicable = task.status === expectedAttemptStatus && task.attempt === attempt;
+      } else if (gateRejected) {
+        applicable = task.status === "rejected";
+      } else {
+        const statusMatches = entry.text.startsWith("DAG gate ")
+          ? task.status === "rejected"
+          : task.status === "failed" ||
+            (task.status === "needs_attention" && !entry.text.includes(" failed: "));
+        applicable =
+          statusMatches && (task.startedAt === null || entry.createdAt >= task.startedAt);
+      }
+      if (!applicable) {
         yield* store.updateOutbox(entry.id, "cancelled", yield* now);
         return;
       }
     }
-    if (entry.id.startsWith("outbox:ready_notice:")) {
+    if (
+      entry.id.startsWith("outbox:ready_notice:") ||
+      (legacy && entry.taskId === null && entry.text.includes(" has ready tasks: "))
+    ) {
       const snapshot = yield* store.getRunSnapshot(run.id);
       if (
         snapshot.run.status === "completed" ||
@@ -1451,6 +1469,7 @@ const make = Effect.gen(function* () {
                   run,
                   `DAG gate ${gate.title} rejected: ${input.reason ?? choice.label}`,
                   { taskId: task.id },
+                  `gate_rejected:${gate.id}`,
                 );
               }
             }),

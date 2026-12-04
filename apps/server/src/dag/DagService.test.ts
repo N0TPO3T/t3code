@@ -57,7 +57,7 @@ const base = {
   title: "DAG",
   objective: "Test the orchestration flow",
 };
-const harness = Effect.gen(function* () {
+const harnessFor = Effect.fn("DagTest.harness")(function* (filename: string) {
   const launches: ThreadLaunch.ThreadLaunchInput[] = [];
   const messages: Threads.ThreadManagementSendInput[] = [];
   const wakes: string[] = [];
@@ -90,7 +90,7 @@ const harness = Effect.gen(function* () {
     native.set(threadId, queued ? [...runsFor(threadId), run] : [run]);
     return run;
   };
-  const store = yield* Layer.build(DagStore.layer(":memory:")).pipe(
+  const store = yield* Layer.build(DagStore.layer(filename)).pipe(
     Effect.map((context) => Context.get(context, DagStore.DagStore)),
   );
   const platform = Layer.mergeAll(
@@ -235,6 +235,7 @@ const harness = Effect.gen(function* () {
     snapshot,
   };
 });
+const harness = harnessFor(":memory:");
 
 it.effect(
   "automatically fans out and joins; project-wide writers wait without delaying parallel readers and worktrees",
@@ -857,4 +858,159 @@ it.live(
         expect(yield* store.listPendingOutbox("worker_message")).toEqual([]);
       }).pipe(Effect.provide(DagStore.layer(filename)));
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("recovers applicable legacy notices and retires obsolete ones after reopening SQLite", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dag-legacy-outbox-" });
+    const filename = path.join(directory, "dag.sqlite");
+    const { completedRunId, applicable, obsolete, attentionTaskId } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* harnessFor(filename);
+        const completed = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+        const worker = completed.tasks[0]!;
+        yield* h.dag.handleRun(h.settle(worker, "completed"));
+        yield* h.done(yield* h.dag.retryTask(worker.id));
+        expect((yield* h.snapshot(completed)).tasks[0]).toMatchObject({
+          status: "succeeded",
+          attempt: 1,
+        });
+
+        const stopped = yield* h.dag.createRun({ ...base, tasks: [agent("stopped")] });
+        const initial = stopped.tasks[0]!;
+        yield* h.dag.handleRun(h.settle(initial, "completed"));
+        const retried = yield* h.dag.retryTask(initial.id);
+        yield* h.dag.handleRun(h.settle(retried, "completed"));
+
+        const waiting = yield* h.dag.createRun({ ...base, tasks: [agent("asking")] });
+        const asking = waiting.tasks[0]!;
+        const question = yield* h.dag.askQuestion(
+          asking.id,
+          { to: "coordinator", question: "Which option?" },
+          asking.threadId!,
+        );
+        const gate = yield* h.dag.openGate(waiting.run.id, {
+          title: "Review",
+          prompt: "Proceed?",
+          owner: "coordinator",
+        });
+
+        const completionText = `DAG ${completed.run.id} completed: 1/1 tasks succeeded. Inspect run_show for details.`;
+        const stopText = `DAG task worker (${worker.id}): Worker turn completed without task_done. Inspect its thread or use task_retry.`;
+        const older = "2000-01-01T00:00:00.000Z";
+        const current = retried.startedAt!;
+        const specs = [
+          {
+            runId: completed.run.id,
+            taskId: worker.id,
+            text: stopText,
+            createdAt: older,
+            shouldDeliver: false,
+          },
+          { runId: completed.run.id, text: completionText, shouldDeliver: true },
+          {
+            runId: stopped.run.id,
+            taskId: retried.id,
+            text: "Earlier attempt: Inspect its thread or use task_retry.",
+            createdAt: older,
+            shouldDeliver: false,
+          },
+          {
+            runId: stopped.run.id,
+            taskId: retried.id,
+            text: "Current attempt: Inspect its thread or use task_retry.",
+            createdAt: current,
+            shouldDeliver: true,
+          },
+          {
+            runId: stopped.run.id,
+            taskId: retried.id,
+            text: "DAG task stopped failed: Provider error.",
+            createdAt: current,
+            shouldDeliver: false,
+          },
+          {
+            runId: stopped.run.id,
+            taskId: retried.id,
+            text: "DAG gate Review rejected: Not approved.",
+            createdAt: current,
+            shouldDeliver: false,
+          },
+          {
+            runId: waiting.run.id,
+            text: "DAG waiting has ready tasks: already launched.",
+            shouldDeliver: false,
+          },
+          {
+            runId: waiting.run.id,
+            taskId: asking.id,
+            questionId: question.id,
+            text: "Open coordinator question.",
+            shouldDeliver: true,
+          },
+          {
+            runId: waiting.run.id,
+            taskId: gate.taskId,
+            gateId: gate.id,
+            text: "Open coordinator gate.",
+            shouldDeliver: true,
+          },
+        ];
+        const applicable: { id: string; text: string }[] = [];
+        const obsolete: string[] = [];
+        for (const [index, spec] of specs.entries()) {
+          const entry = yield* h.store.putOutbox(
+            DagStore.makeOutbox(
+              `notice:00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+              {
+                kind: "coordinator_notice",
+                runId: spec.runId,
+                taskId: spec.taskId ?? null,
+                questionId: spec.questionId ?? null,
+                gateId: spec.gateId ?? null,
+                targetThreadId: coordinatorThreadId,
+                text: spec.text,
+                sendMode: "queue_after_active",
+                createdAt: spec.createdAt ?? current,
+              },
+            ),
+          );
+          yield* h.store.updateOutbox(
+            entry.id,
+            "pending",
+            entry.createdAt,
+            "Earlier delivery failed.",
+          );
+          if (spec.shouldDeliver) applicable.push({ id: entry.id, text: spec.text });
+          else obsolete.push(entry.id);
+        }
+        return {
+          completedRunId: completed.run.id,
+          applicable,
+          obsolete,
+          attentionTaskId: retried.id,
+        };
+      }),
+    );
+
+    const recovered = yield* harnessFor(filename);
+    expect((yield* recovered.store.getRun(completedRunId)).status).toBe("completed");
+    expect(
+      yield* recovered.store.listPendingOutbox("coordinator_notice", completedRunId),
+    ).toHaveLength(2);
+    yield* recovered.dag.recover();
+    expect(recovered.wakes).toEqual(applicable.map(({ text }) => text));
+    expect((yield* recovered.dag.listInbox("user")).attention).toMatchObject([
+      { kind: "task_attention", taskId: attentionTaskId },
+    ]);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string; status: string }>`SELECT id, status FROM dag_outbox`;
+      const status = new Map(rows.map((row) => [row.id, row.status]));
+      expect(obsolete.map((id) => status.get(id))).toEqual(obsolete.map(() => "cancelled"));
+      expect(applicable.map(({ id }) => status.get(id))).toEqual(applicable.map(() => "delivered"));
+    }).pipe(Effect.provide(NodeSqlite.layer({ filename })));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
