@@ -57,7 +57,10 @@ const base = {
   title: "DAG",
   objective: "Test the orchestration flow",
 };
-const harnessFor = Effect.fn("DagTest.harness")(function* (filename: string) {
+const harnessFor = Effect.fn("DagTest.harness")(function* (
+  filename: string,
+  { rejectWorkerReplies = false } = {},
+) {
   const launches: ThreadLaunch.ThreadLaunchInput[] = [];
   const messages: Threads.ThreadManagementSendInput[] = [];
   const wakes: string[] = [];
@@ -151,16 +154,20 @@ const harnessFor = Effect.fn("DagTest.harness")(function* (filename: string) {
     Layer.mock(Threads.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(McpTestkit.liveThreadShell(id)),
       sendToThread: (input) =>
-        Effect.sync(() => {
-          messages.push(input);
-          return {
-            run: makeNative(
-              input.threadId,
-              input.messageId,
-              queueFollowups && input.mode === "queue",
-            ),
-          } as Threads.ThreadManagementSendResult;
-        }),
+        rejectWorkerReplies
+          ? Effect.fail(
+              new Threads.ThreadManagementThreadArchivedError({ threadId: input.threadId }),
+            )
+          : Effect.sync(() => {
+              messages.push(input);
+              return {
+                run: makeNative(
+                  input.threadId,
+                  input.messageId,
+                  queueFollowups && input.mode === "queue",
+                ),
+              } as Threads.ThreadManagementSendResult;
+            }),
       interruptThread: Effect.fn("DagTest.interrupt")(function* (input) {
         const task = yield* store.findThreadTask(input.threadId);
         const run = task && (yield* store.getRun(task.runId));
@@ -927,21 +934,26 @@ it.live("recovers applicable legacy notices and retires obsolete ones after reop
           {
             runId: stopped.run.id,
             taskId: retried.id,
-            text: "DAG task stopped failed: Provider error.",
+            text: `DAG task ${retried.key} (${retried.id}) failed: Provider error.`,
             createdAt: current,
             shouldDeliver: false,
           },
           {
             runId: stopped.run.id,
             taskId: retried.id,
-            text: "DAG gate Review rejected: Not approved.",
+            text: `DAG gate ${retried.title} rejected: Not approved.`,
             createdAt: current,
             shouldDeliver: false,
           },
           {
             runId: waiting.run.id,
-            text: "DAG waiting has ready tasks: already launched.",
+            text: `DAG ${waiting.run.id} has ready tasks: already launched.`,
             shouldDeliver: false,
+          },
+          {
+            runId: waiting.run.id,
+            text: "DAG notice: the coordinator has ready tasks: reported in a separate run.",
+            shouldDeliver: true,
           },
           {
             runId: waiting.run.id,
@@ -1011,6 +1023,71 @@ it.live("recovers applicable legacy notices and retires obsolete ones after reop
       const status = new Map(rows.map((row) => [row.id, row.status]));
       expect(obsolete.map((id) => status.get(id))).toEqual(obsolete.map(() => "cancelled"));
       expect(applicable.map(({ id }) => status.get(id))).toEqual(applicable.map(() => "delivered"));
+    }).pipe(Effect.provide(NodeSqlite.layer({ filename })));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("delivers a legacy worker reply failure wake once after reopening SQLite", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dag-legacy-reply-" });
+    const filename = path.join(directory, "dag.sqlite");
+    const legacyKey = "notice:00000000-0000-4000-8000-000000000001";
+    const legacyId = `outbox:${legacyKey}`;
+    const { taskId, noticeText } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* harnessFor(filename, { rejectWorkerReplies: true });
+        const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+        const worker = flow.tasks[0]!;
+        const question = yield* h.dag.askQuestion(
+          worker.id,
+          { to: "user", question: "Which option?" },
+          worker.threadId!,
+        );
+        yield* h.dag.handleRun(h.settle(worker, "completed"));
+        h.failNotices(true);
+        yield* h.dag.replyQuestion(question.id, "Option A");
+        expect((yield* h.store.getTask(worker.id)).status).toBe("needs_attention");
+        const pending = yield* h.store.listPendingOutbox("coordinator_notice", flow.run.id);
+        expect(pending).toHaveLength(1);
+        const [notice] = pending;
+        expect(notice!.text).toContain("Worker message delivery failed:");
+        expect(h.wakes).toEqual([]);
+
+        // Restore the row identity used by the legacy producer without changing the generated text.
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE dag_outbox
+            SET id = ${legacyId}, command_id = ${`dag:${legacyKey}`}, message_id = ${`dag:${legacyKey}`}
+            WHERE id = ${notice!.id}`;
+        }).pipe(Effect.provide(NodeSqlite.layer({ filename })));
+        return { taskId: worker.id, noticeText: notice!.text };
+      }),
+    );
+
+    const recovered = yield* harnessFor(filename);
+    expect((yield* recovered.dag.listInbox("user")).attention.map(({ kind }) => kind)).toEqual([
+      "task_attention",
+      "delivery_failure",
+    ]);
+    yield* recovered.dag.recover();
+    expect(recovered.wakes).toEqual([noticeText]);
+    yield* recovered.dag.recover();
+    expect(recovered.wakes).toEqual([noticeText]);
+    expect((yield* recovered.dag.listInbox("user")).attention).toMatchObject([
+      {
+        kind: "task_attention",
+        taskId,
+        reason: expect.stringContaining("Worker message delivery failed:"),
+      },
+    ]);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{
+        status: string;
+      }>`SELECT status FROM dag_outbox WHERE id = ${legacyId}`;
+      expect(rows).toEqual([{ status: "delivered" }]);
     }).pipe(Effect.provide(NodeSqlite.layer({ filename })));
   }).pipe(Effect.provide(NodeServices.layer)),
 );

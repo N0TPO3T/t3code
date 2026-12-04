@@ -206,10 +206,15 @@ const make = Effect.gen(function* () {
       } else if (gateRejected) {
         applicable = task.status === "rejected";
       } else {
-        const statusMatches = entry.text.startsWith("DAG gate ")
+        const taskPrefix = `DAG task ${task.key} (${task.id})`;
+        const needsAttention = task.status === "needs_attention" || task.status === "failed";
+        const statusMatches = entry.text.startsWith(`DAG gate ${task.title} rejected: `)
           ? task.status === "rejected"
-          : task.status === "failed" ||
-            (task.status === "needs_attention" && !entry.text.includes(" failed: "));
+          : entry.text.startsWith(`${taskPrefix} failed: `)
+            ? task.status === "failed"
+            : entry.text.startsWith(`${taskPrefix}: `)
+              ? needsAttention
+              : needsAttention || task.status === "rejected";
         applicable =
           statusMatches && (task.startedAt === null || entry.createdAt >= task.startedAt);
       }
@@ -220,7 +225,7 @@ const make = Effect.gen(function* () {
     }
     if (
       entry.id.startsWith("outbox:ready_notice:") ||
-      (legacy && entry.taskId === null && entry.text.includes(" has ready tasks: "))
+      (legacy && entry.taskId === null && entry.text.startsWith(`DAG ${run.id} has ready tasks: `))
     ) {
       const snapshot = yield* store.getRunSnapshot(run.id);
       if (
