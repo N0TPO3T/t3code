@@ -43,9 +43,9 @@ export function GitScmBranchPicker({
         title={label}
       >
         <GitBranchIcon aria-hidden />
-        <span className="truncate font-mono">{label}</span>
+        <span className="min-w-0 truncate font-mono">{label}</span>
         {status.isUnborn ? (
-          <span className="text-muted-foreground">
+          <span className="shrink-0 text-muted-foreground">
             <T>Initial branch</T>
           </span>
         ) : null}

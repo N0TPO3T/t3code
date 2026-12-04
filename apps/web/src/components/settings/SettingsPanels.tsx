@@ -4,7 +4,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { NotificationSettings } from "./NotificationSettings";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
 import { CheckIcon } from "lucide-react";
-import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
+import { msg, T, useGT, useMessages, plural, part, Var, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import {
@@ -1905,6 +1905,8 @@ function ScopedCompactIdleThreadsRow() {
   );
 }
 
+const SUBAGENT_CLEANUP_MINUTES = [2, 5, 15, 30, 60] as const;
+
 export function ThreadsSettingsPanel() {
   const setting = useSearchableSetting();
   const messages = useMessages();
@@ -2170,6 +2172,70 @@ export function ThreadsSettingsPanel() {
               }
             />
           ) : null}
+        </SettingsSection>
+      ) : null}
+
+      {hasServerTargets && !isProjectScope ? (
+        <SettingsSection id="subagent-sidebar" title={gt`Sidebar subagents`}>
+          <SettingsRow
+            serverScoped
+            {...setting("subagent-auto-cleanup")}
+            settingKeys={["subagentAutoCleanupMinutes"]}
+            description={gt`Hide settled subagents from the sidebar and release idle sessions. Their conversations stay available.`}
+            control={
+              <Select<(typeof SUBAGENT_CLEANUP_MINUTES)[number] | "off">
+                value={settings.subagentAutoCleanupMinutes ?? "off"}
+                onValueChange={(value) => {
+                  if (value === "off") updateSettings({ subagentAutoCleanupMinutes: null });
+                  else if (value !== null) updateSettings({ subagentAutoCleanupMinutes: value });
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="w-full sm:w-40"
+                  aria-label={gt`Hide settled subagents after`}
+                >
+                  <SelectValue>
+                    {settings.subagentAutoCleanupMinutes === null ? (
+                      <T>Off</T>
+                    ) : (
+                      <T>
+                        <Var>{settings.subagentAutoCleanupMinutes}</Var> minutes
+                      </T>
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="off">
+                    <T>Off</T>
+                  </SelectItem>
+                  {SUBAGENT_CLEANUP_MINUTES.map((minutes) => (
+                    <SelectItem key={minutes} value={minutes}>
+                      <T>
+                        <Var>{minutes}</Var> minutes
+                      </T>
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
+          <SettingsRow
+            serverScoped
+            {...setting("subagent-auto-delete-dag-workers")}
+            settingKeys={["subagentAutoDeleteDagWorkers"]}
+            description={gt`Permanently delete expired DAG worker conversations instead of hiding them. Other subagents are never deleted.`}
+            control={
+              <ScopedSwitch
+                settingKeys={["subagentAutoDeleteDagWorkers"]}
+                checked={settings.subagentAutoDeleteDagWorkers}
+                onCheckedChange={(checked) =>
+                  updateSettings({ subagentAutoDeleteDagWorkers: checked })
+                }
+                aria-label={gt`Automatically delete settled DAG workers`}
+              />
+            }
+          />
         </SettingsSection>
       ) : null}
 

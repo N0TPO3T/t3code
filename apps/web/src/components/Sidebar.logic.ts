@@ -607,10 +607,14 @@ export function filterSidebarV2VisibleThreads<
   threads: readonly T[],
   scopedProjectKeys: ReadonlySet<string> | null,
   delegatedUnderParent: ReadonlySet<string>,
+  nestedUnderParent?: ReadonlySet<string>,
 ): T[] {
   const listed = threads.filter(
     (thread) =>
       thread.archivedAt === null &&
+      !nestedUnderParent?.has(
+        threadEntityKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      ) &&
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
         thread.lineage,

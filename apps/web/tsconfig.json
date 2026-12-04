@@ -31,6 +31,7 @@
   "include": [
     "src",
     "../server/src/scm/ScmContracts.ts",
+    "../server/src/subagentCleanup/SubagentCleanupContracts.ts",
     "vite",
     "vite.config.ts",
     "vercel.ts",

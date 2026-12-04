@@ -44,8 +44,8 @@ export function GitScmFileList({
   const title = staged ? gt`Staged Changes` : gt`Changes`;
   return (
     <section aria-label={title} className="min-w-0 border-b border-border/60">
-      <header className="flex min-h-8 items-center justify-between gap-2 bg-muted/30 px-3">
-        <h3 className="text-xs font-medium">
+      <header className="flex min-h-8 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 bg-muted/30 px-2">
+        <h3 className="min-w-0 text-xs font-medium">
           {staged ? (
             <T>
               Staged Changes (<Var>{entries.length}</Var>)
@@ -99,7 +99,7 @@ export function GitScmFileList({
                   >
                     {entry.code}
                   </span>
-                  <span className="truncate font-mono font-normal">{description}</span>
+                  <span className="min-w-0 truncate font-mono font-normal">{description}</span>
                 </Button>
                 <Button
                   variant="ghost-muted"

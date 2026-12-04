@@ -230,12 +230,7 @@ describe("PreviewPanelShell resize", () => {
     document.head.append(styles);
     const panel = (open: boolean) => (
       <div style={{ width: 1000 }}>
-        <PreviewPanelShell
-          mode="inline"
-          defaultWidth={400}
-          widthStorageKey={storageKey}
-          open={open}
-        >
+        <PreviewPanelShell mode="inline" widthStorageKey={storageKey} open={open}>
           <div role="region" aria-label="Panel content" />
         </PreviewPanelShell>
       </div>
@@ -251,6 +246,7 @@ describe("PreviewPanelShell resize", () => {
       const pointer = { bubbles: true, pointerId: 1, button: 0 };
       // Synthetic events have no active browser pointer to capture.
       using _capture = vi.spyOn(handle, "setPointerCapture").mockImplementation(() => {});
+      expect(host.getBoundingClientRect().width).toBe(400);
       await act(() => {
         handle.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, clientX: 500 }));
         handle.dispatchEvent(new PointerEvent("pointermove", { ...pointer, clientX: 460 }));
@@ -265,8 +261,20 @@ describe("PreviewPanelShell resize", () => {
       await act(() => {
         handle.dispatchEvent(new PointerEvent("pointerup", { ...pointer, clientX: 460 }));
       });
+      await act(() => {
+        handle.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, clientX: 460 }));
+        handle.dispatchEvent(new PointerEvent("pointermove", { ...pointer, clientX: 700 }));
+      });
+      await vi.waitFor(() => expect(host.getBoundingClientRect().width).toBe(200));
+      await act(() => {
+        handle.dispatchEvent(new PointerEvent("pointermove", { ...pointer, clientX: 900 }));
+      });
+      expect(host.getBoundingClientRect().width).toBe(200);
+      await act(() => {
+        handle.dispatchEvent(new PointerEvent("pointerup", { ...pointer, clientX: 900 }));
+      });
       await screen.rerender(panel(false));
-      expect(content.getBoundingClientRect().width).toBe(439);
+      expect(content.getBoundingClientRect().width).toBe(199);
     } finally {
       styles.remove();
       localStorage.removeItem(storageKey);

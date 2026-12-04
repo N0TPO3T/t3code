@@ -160,21 +160,23 @@ function ConnectedGitScmPanel(
 
   return (
     <div
-      className="flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground"
+      className="@container flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground"
       aria-label={gt`Git source control`}
     >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border px-2 py-1.5">
         {status?.isRepo ? (
-          <GitScmBranchPicker
-            status={status}
-            branches={branches}
-            error={branchError}
-            disabled={writesDisabled}
-            onSwitch={(branch) => run(() => scm.switchBranch(prepared, { cwd, branch }))}
-            onCreate={(branch) => run(() => scm.createBranch(prepared, { cwd, branch }))}
-          />
+          <div className="min-w-0 max-w-full @max-[280px]:w-full">
+            <GitScmBranchPicker
+              status={status}
+              branches={branches}
+              error={branchError}
+              disabled={writesDisabled}
+              onSwitch={(branch) => run(() => scm.switchBranch(prepared, { cwd, branch }))}
+              onCreate={(branch) => run(() => scm.createBranch(prepared, { cwd, branch }))}
+            />
+          </div>
         ) : null}
-        <div className="ml-auto flex flex-wrap items-center gap-0.5">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-0.5 @max-[280px]:ml-0">
           {status?.isRepo ? (
             <>
               <Button
@@ -238,7 +240,7 @@ function ConnectedGitScmPanel(
       {status?.isRepo ? (
         <>
           <form
-            className="shrink-0 space-y-2 border-b border-border p-2"
+            className="min-w-0 shrink-0 space-y-2 break-words border-b border-border p-2"
             onSubmit={(event) => {
               event.preventDefault();
               submitCommit(false);

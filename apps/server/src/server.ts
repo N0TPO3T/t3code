@@ -264,6 +264,7 @@ import {
 import * as ServerActivation from "./serverActivation.ts";
 import * as DagLayer from "./dag/DagLayer.ts";
 import * as ScmLayer from "./scm/ScmLayer.ts";
+import * as SubagentCleanupLayer from "./subagentCleanup/SubagentCleanupLayer.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -957,7 +958,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
   ),
 ).pipe(
-  Layer.provide(DagLayer.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  Layer.provide(
+    SubagentCleanupLayer.layer.pipe(
+      Layer.provideMerge(DagLayer.layer),
+      Layer.provide(ProjectionStoreV2.layer),
+    ),
+  ),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),

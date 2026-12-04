@@ -1951,4 +1951,36 @@ describe("filterSidebarV2VisibleThreads", () => {
       filterSidebarV2VisibleThreads([left, archived], null, new Set()).map((entry) => entry.id),
     ).toEqual(["thread-left"]);
   });
+
+  it("lists a nested DAG worker only under the present coordinator, leaving orphan and other-environment workers at top level", () => {
+    const here = EnvironmentId.make("local");
+    const other = EnvironmentId.make("other");
+    const thread = (id: string, environmentId = here) => ({
+      environmentId,
+      id: ThreadId.make(id),
+      projectId: "project",
+      archivedAt: null,
+      lineage: {
+        rootThreadId: ThreadId.make(id),
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+    });
+    const coordinator = thread("coordinator");
+    const worker = thread("worker");
+    const orphan = thread("orphan");
+    const otherWorker = thread("worker", other);
+    expect(
+      filterSidebarV2VisibleThreads(
+        [coordinator, worker, orphan, otherWorker],
+        null,
+        new Set(),
+        new Set([threadKey({ environmentId: here, threadId: worker.id })]),
+      ),
+    ).toEqual([coordinator, orphan, otherWorker]);
+    expect(filterSidebarV2VisibleThreads([worker, orphan], null, new Set())).toEqual([
+      worker,
+      orphan,
+    ]);
+  });
 });

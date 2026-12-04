@@ -741,6 +741,20 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "subagent-auto-cleanup",
+    title: msg("Hide settled subagents after"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [msg("sidebar agent subagent worker hide automatic cleanup minutes")],
+  },
+  {
+    id: "subagent-auto-delete-dag-workers",
+    title: msg("Automatically delete settled DAG workers"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [msg("sidebar DAG worker permanently delete automatic cleanup")],
+  },
+  {
     id: "compact-idle-threads",
     title: msg("Compact idle threads"),
     to: "/settings/providers",

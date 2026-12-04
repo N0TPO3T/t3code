@@ -75,7 +75,7 @@ export function GitScmDiffPreview({
   return (
     <section
       aria-label={staged ? gt`Staged diff` : gt`Unstaged diff`}
-      className="flex max-h-[50%] min-h-20 shrink-0 flex-col border-t border-border bg-background"
+      className="flex max-h-[50%] min-h-20 min-w-0 shrink-0 flex-col border-t border-border bg-background"
     >
       <header className="flex items-center gap-1 border-b border-border bg-muted/35 px-2 py-1">
         <SharedTooltipTrigger
@@ -101,7 +101,7 @@ export function GitScmDiffPreview({
           <XIcon aria-hidden />
         </Button>
       </header>
-      <div className="min-h-0 overflow-auto text-xs">
+      <div className="min-h-0 min-w-0 overflow-auto break-words text-xs">
         {snapshot === null ? (
           <p className="p-2 text-muted-foreground">
             <T>Loading diff…</T>

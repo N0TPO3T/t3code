@@ -163,7 +163,12 @@ import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
-import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import {
+  readEnvironmentScope,
+  readPreparedConnection,
+  useEnvironmentsWithScope,
+  useEnvironmentScope,
+} from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
@@ -275,6 +280,9 @@ import {
   usePromotingDraftThreadKeys,
 } from "../composerDraftStore";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+import { useSidebarSubagentHeartbeats, useSidebarSubagents } from "../hooks/useSidebarSubagents";
+import { updateSubagent, type SubagentSidebarAction } from "../lib/subagentSidebarClient";
+import { SidebarSubagentTree } from "./sidebar/SidebarSubagentTree";
 import {
   SidebarSearchResultRow,
   SortableThreadRow,
@@ -377,6 +385,7 @@ interface SidebarThreadPartitionInput {
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   /** Tasks linked environments run for a listed thread; they show under it. */
   readonly delegatedUnderParent: ReadonlySet<string>;
+  readonly nestedUnderParent: ReadonlySet<string>;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
@@ -447,6 +456,7 @@ function useSidebarThreads(input: {
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
+  readonly nestedUnderParent: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
   readonly departingThreadKey: string | null;
   // Set in boring mode: the project groups to fold active threads into, in order.
@@ -462,6 +472,7 @@ function useSidebarThreads(input: {
     optimisticDrop,
     threads,
     delegatedUnderParent,
+    nestedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
     folderGroups,
@@ -511,6 +522,7 @@ function useSidebarThreads(input: {
     threads,
     scopedProjectKeys,
     delegatedUnderParent,
+    nestedUnderParent,
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
@@ -663,13 +675,19 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     threads,
     scopedProjectKeys,
     delegatedUnderParent,
+    nestedUnderParent,
     serverConfigs,
     optimisticDrop,
     workingShelfEnabled,
     sortActiveBySend,
   } = input;
   const preciseNow = new Date().toISOString();
-  const visible = filterSidebarV2VisibleThreads(threads, scopedProjectKeys, delegatedUnderParent);
+  const visible = filterSidebarV2VisibleThreads(
+    threads,
+    scopedProjectKeys,
+    delegatedUnderParent,
+    nestedUnderParent,
+  );
   const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
   const pinned: EnvironmentThreadShell[] = [];
   const active: EnvironmentThreadShell[] = [];
@@ -1071,6 +1089,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
+  const sidebarSubagents = useSidebarSubagents(connectedEnvironmentIds);
+  const subagentOperators = useEnvironmentsWithScope(
+    connectedEnvironmentIds.map((environmentId) => ({ environmentId })),
+    AuthOrchestrationOperateScope,
+  );
   const queuePendingFileDrop = useSidebarPendingFileDropStore((s) => s.queuePendingFileDrop);
   const clearPendingFileDrop = useSidebarPendingFileDropStore((s) => s.clearPendingFileDrop);
   const [renamingThreadRef, setRenamingThreadRef] = useState<ScopedThreadRef | null>(null);
@@ -1121,6 +1144,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeDraftRedirect,
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  useSidebarSubagentHeartbeats(routeThreadRef, sidebarSubagents);
 
   // A selection made under one scope can hold threads the next scope hides.
   // The viewport outlives the scope and does not anchor, so a new list starts at the top.
@@ -1165,10 +1189,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
+  const routeDagWorkerParent = (() => {
+    if (routeThreadRef === null) return null;
+    const snapshot = sidebarSubagents.get(routeThreadRef.environmentId);
+    if (!snapshot?.nestedDagWorkerThreadIds.includes(routeThreadRef.threadId)) return null;
+    for (const group of Object.values(snapshot.byParent)) {
+      const child = [...group.visible, ...group.hidden].find(
+        (entry) => entry.threadId === routeThreadRef.threadId,
+      );
+      if (child) return scopeThreadRef(routeThreadRef.environmentId, child.parentThreadId);
+    }
+    return null;
+  })();
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
-      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+      : scopedThreadKey(
+          resolveListedAncestorThreadRef(routeDagWorkerParent ?? routeThreadRef, threads),
+        );
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
@@ -1245,6 +1283,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
+  const nestedUnderParent = new Set<string>();
+  if (sidebarSubagents.size > 0) {
+    for (const thread of filterSidebarV2VisibleThreads(
+      listedThreads,
+      scopedProjectKeys,
+      delegatedUnderParent,
+    )) {
+      const group = sidebarSubagents.get(thread.environmentId)?.byParent[thread.id];
+      if (!group) continue;
+      for (const child of [...group.visible, ...group.hidden]) {
+        if (child.kind === "dag_worker")
+          nestedUnderParent.add(
+            scopedThreadKey(scopeThreadRef(thread.environmentId, child.threadId)),
+          );
+      }
+    }
+  }
   const threadSearch = useThreadSearch(
     connectedEnvironmentIds,
     threadSearchQuery,
@@ -1416,6 +1471,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     optimisticDrop,
     threads: listedThreads,
     delegatedUnderParent,
+    nestedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
     folderGroups: boringSidebarEnabled
@@ -1541,6 +1597,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     return router.navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(threadRef),
+    });
+  };
+
+  const performSubagentAction = (
+    environmentId: EnvironmentId,
+    id: ThreadId,
+    action: SubagentSidebarAction,
+  ) => {
+    const connection = readPreparedConnection(environmentId);
+    if (!connection) return;
+    void updateSubagent(connection, id, action).catch(() => {
+      toastManager.add({ type: "error", title: gt`Could not update subagent` });
     });
   };
 
@@ -3635,6 +3703,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         : isCard
                           ? "card"
                           : "slim";
+                      const subagents = sidebarSubagents.get(thread.environmentId);
                       return (
                         <SortableThreadRow
                           key={threadKey}
@@ -3723,6 +3792,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onUnpin={attemptUnpin}
                           onAcknowledgeWoke={acknowledgeWoke}
                           onFileDropThreads={handleThreadFileDrop}
+                          nestedChildren={
+                            subagents?.byParent[thread.id] && (
+                              <SidebarSubagentTree
+                                parent={scopeThreadRef(thread.environmentId, thread.id)}
+                                activeThreadKey={routeThreadKey}
+                                groups={subagents.byParent}
+                                canOperate={subagentOperators.has(thread.environmentId)}
+                                navigate={navigateToThread}
+                                onAction={(id, action) =>
+                                  performSubagentAction(thread.environmentId, id, action)
+                                }
+                              />
+                            )
+                          }
                         />
                       );
                     };
