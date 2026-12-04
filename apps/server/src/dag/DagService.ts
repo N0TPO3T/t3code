@@ -40,6 +40,7 @@ import {
 } from "../mcp/delegatedTaskModes.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -119,6 +120,7 @@ const make = Effect.gen(function* () {
   const store = yield* DagStore;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const launch = yield* ThreadLaunch.ThreadLaunchService;
   const threads = yield* Threads.ThreadManagementService;
   const projects = yield* Projects.ProjectService;
@@ -901,7 +903,15 @@ const make = Effect.gen(function* () {
     return yield* locks.withLock(
       projectId,
       Effect.gen(function* () {
-        yield* store.createRun(run, tasks, deps, gates);
+        const persist = store.createRun(run, tasks, deps, gates);
+        // Cleanup reads the DAG store under the executor's exclusive barrier.
+        // Publish the binding under the shared lock, but release it before launching work.
+        yield* parent === null
+          ? persist
+          : threadCommands.withLock(
+              parent.id,
+              coordinator(parent.id).pipe(Effect.andThen(persist)),
+            );
         yield* advance(run);
         return yield* store.getRunSnapshot(run.id);
       }),

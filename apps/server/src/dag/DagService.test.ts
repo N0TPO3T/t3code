@@ -33,6 +33,7 @@ import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as McpTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -98,6 +99,7 @@ const harnessFor = Effect.fn("DagTest.harness")(function* (
   );
   const platform = Layer.mergeAll(
     NodeCrypto.layer,
+    ThreadCommandExecutor.layer,
     Layer.mock(Projects.ProjectService)({ getById: () => Effect.succeedSome(project) }),
     Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
     ManagedPolicy.layerTest(),
