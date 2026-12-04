@@ -1,4 +1,4 @@
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { it, expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { DagQuestionId, DagRunId, DagTaskId, type DagRun, type DagTask } from "./contracts.ts";
@@ -101,5 +101,54 @@ it.effect("escalates the question and accepts exactly one answer from the intend
     });
     expect(snapshot.tasks[0]?.status).toBe("running");
     expect((yield* store.listInbox("user")).questions).toEqual([]);
+    expect(yield* store.listPendingOutbox("worker_message")).toMatchObject([
+      {
+        id: `outbox:reply:${questionId}`,
+        messageId: `dag:reply:${questionId}`,
+        targetThreadId: task.threadId,
+        text: `Answer to DAG question ${questionId}: B`,
+      },
+    ]);
+  }).pipe(Effect.provide(layer(":memory:"))),
+);
+
+it.effect("preserves a native writer hold independently of logical task status", () =>
+  Effect.gen(function* () {
+    const store = yield* DagStore;
+    yield* store.createRun(run, [task]);
+    const threadId = task.threadId!;
+    const hold = {
+      id: "hold",
+      projectId: run.projectId,
+      runId: run.id,
+      taskId: task.id,
+      threadId,
+      nativeRunId: null,
+      createdAt: stamp,
+    };
+    yield* store.putWriterHold(hold);
+    yield* store.putWriterHold({ ...hold, nativeRunId: RunId.make("native") });
+    yield* store.transitionTask(task.id, "running", {
+      status: "needs_attention",
+      errorDetail: "Turn stopped.",
+      endedAt: stamp,
+    });
+    expect(yield* store.projectHasWriterHold(run.projectId)).toBe(true);
+    expect((yield* store.findWriterHoldsByThread(threadId))[0]?.nativeRunId).toBe("native");
+    expect((yield* store.listInbox("user")).attention).toMatchObject([
+      {
+        kind: "task_attention",
+        runId: run.id,
+        taskId: task.id,
+        threadId,
+        reason: "Turn stopped.",
+        updatedAt: stamp,
+      },
+    ]);
+    yield* store.transitionTask(task.id, "needs_attention", { status: "cancelled" });
+    expect((yield* store.listInbox("user")).attention).toEqual([]);
+    expect(yield* store.projectHasWriterHold(run.projectId)).toBe(true);
+    yield* store.removeWriterHold(hold.id);
+    expect(yield* store.projectHasWriterHold(run.projectId)).toBe(false);
   }).pipe(Effect.provide(layer(":memory:"))),
 );

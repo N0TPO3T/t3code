@@ -1,8 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthSessionId,
   EnvironmentId,
-  type MessageId,
+  MessageId,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -14,11 +15,15 @@ import {
 } from "@t3tools/contracts";
 import type { DagRunSnapshot, DagTask, TaskInput } from "@t3tools/dag-orchestration/contracts";
 import * as DagStore from "@t3tools/dag-orchestration/store";
+import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { HttpRouter } from "effect/http";
 import * as Auth from "../auth/EnvironmentAuth.ts";
@@ -56,6 +61,8 @@ const harness = Effect.gen(function* () {
   const launches: ThreadLaunch.ThreadLaunchInput[] = [];
   const messages: Threads.ThreadManagementSendInput[] = [];
   const wakes: string[] = [];
+  const notices: { commandId: string; messageId: MessageId }[] = [];
+  let noticeUnavailable = false;
   const project = { id: projectId, defaultModelSelection: modelSelection } as Project;
   const native = new Map<ThreadId, OrchestrationV2Run>();
   const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
@@ -87,20 +94,27 @@ const harness = Effect.gen(function* () {
         Effect.sync(
           () =>
             ({
-              runs: [native.get(threadId)],
+              runs: [native.get(threadId)].filter((run) => run !== undefined),
               turnItems: [],
             }) as unknown as OrchestrationV2ThreadProjection,
         ),
     }),
     Layer.mock(Orchestrator.OrchestratorV2)({
-      dispatch: (command) =>
-        Effect.sync(() => {
-          if (command.type === "message.dispatch") wakes.push(command.text);
-          return {
-            sequence: wakes.length,
-            changedThreads: [],
-          } as unknown as Orchestrator.OrchestratorV2DispatchResult;
-        }),
+      dispatch: Effect.fn("DagTest.dispatch")(function* (command) {
+        if (command.type === "message.dispatch") {
+          notices.push({ commandId: command.commandId, messageId: command.messageId });
+          if (noticeUnavailable)
+            return yield* new Orchestrator.OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+            });
+          wakes.push(command.text);
+        }
+        return {
+          sequence: wakes.length,
+          changedThreads: [],
+        } as unknown as Orchestrator.OrchestratorV2DispatchResult;
+      }),
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
       checkWorktreeBase: () => Effect.void,
@@ -125,6 +139,7 @@ const harness = Effect.gen(function* () {
         }),
     }),
     Layer.mock(Threads.ThreadManagementService)({
+      getThreadShell: (id) => Effect.succeed(McpTestkit.liveThreadShell(id)),
       sendToThread: (input) =>
         Effect.sync(() => {
           messages.push(input);
@@ -136,21 +151,41 @@ const harness = Effect.gen(function* () {
     }),
     DagStore.layer(":memory:"),
   );
-  const service = yield* Layer.build(DagService.layer.pipe(Layer.provide(platform)));
+  const service = yield* Layer.build(DagService.layer.pipe(Layer.provideMerge(platform)));
   const dag = Context.get(service, DagService.DagService);
   const settle = (task: DagTask, status: OrchestrationV2Run["status"]) => {
     const run = { ...native.get(task.threadId!)!, status };
     native.set(run.threadId, run);
     return run;
   };
-  const done = (task: DagTask) =>
+  const complete = (task: DagTask) =>
     dag.completeTask(
       task.id,
       { outcome: "succeeded", summary: `${task.key} completed` },
       task.threadId!,
     );
   const snapshot = (value: DagRunSnapshot) => dag.getRunSnapshot(value.run.id);
-  return { dag, service, launches, messages, wakes, settle, done, snapshot };
+  const done = Effect.fn("DagTest.done")(function* (task: DagTask) {
+    yield* complete(task);
+    yield* dag.handleRun(settle(task, "completed"));
+  });
+  return {
+    dag,
+    service,
+    store: Context.get(service, DagStore.DagStore),
+    launches,
+    messages,
+    wakes,
+    notices,
+    failNotices: (fail: boolean) => {
+      noticeUnavailable = fail;
+    },
+    makeNative,
+    settle,
+    complete,
+    done,
+    snapshot,
+  };
 });
 
 it.effect(
@@ -180,7 +215,9 @@ it.effect(
         "root",
         "worktree",
       ]);
-      yield* h.done(first.tasks[0]!);
+      yield* h.complete(first.tasks[0]!);
+      expect((yield* h.snapshot(flow)).tasks[1]?.status).toBe("ready");
+      yield* h.dag.handleRun(h.settle(first.tasks[0]!, "completed"));
       const running = yield* h.snapshot(flow);
       expect(running.tasks.map(({ status }) => status)).toEqual([
         "succeeded",
@@ -389,6 +426,25 @@ it.effect("requires environment scopes and serves DAG events only to authenticat
       body: JSON.stringify(base),
     });
     expect(created.status).toBe(200);
+    const stop = yield* h.dag.createRun({ ...base, tasks: [agent("stop")] });
+    const task = stop.tasks[0]!;
+    yield* h.dag.handleRun(h.settle(task, "completed"));
+    const readInbox = () =>
+      request("inbox", { headers: { authorization: "Bearer read" } }).pipe(
+        Effect.flatMap((res) => Effect.promise(() => res.json())),
+      );
+    expect(yield* readInbox()).toMatchObject({
+      attention: [{ kind: "task_attention", taskId: task.id }],
+    });
+    yield* h.dag.recover();
+    expect(yield* readInbox()).toMatchObject({
+      attention: [{ taskId: task.id, reason: "Worker turn completed without task_done." }],
+    });
+    yield* request(`tasks/${task.id}/retry`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner" },
+    });
+    expect(yield* readInbox()).toMatchObject({ attention: [] });
     expect(yield* Fiber.join(receive)).toContain("run_changed");
   }),
 );
@@ -398,7 +454,6 @@ it.effect("invokes t3_dag with caller inference and enforced worker ownership", 
     const h = yield* harness;
     const handlers = McpToolAccess.HandlersLayer.layer(DagMcp.layer).pipe(
       Layer.provideMerge(Layer.succeedContext(h.service)),
-      Layer.provideMerge(McpTestkit.liveThreadsLayer),
       Layer.provideMerge(
         Layer.succeed(McpInvocation.McpInvocationContext, {
           environmentId: EnvironmentId.make("test-env"),
@@ -436,6 +491,207 @@ it.effect("invokes t3_dag with caller inference and enforced worker ownership", 
         })
         .pipe(Stream.unwrap, Stream.runCollect);
       expect((yield* h.dag.getRunSnapshot(run!.id)).tasks[0]?.status).toBe("running");
+      for (const action of ["run_list", "run_show", "inbox", "run_create", "task_done"]) {
+        const scope = yield* McpInvocation.McpInvocationContext;
+        const results = yield* tool
+          .handle("t3_dag", {
+            action,
+            runId: run!.id,
+            taskId: tasks[0]!.id,
+            title: "Denied",
+            objective: "Denied",
+            outcome: "succeeded",
+            summary: "Denied",
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provideService(McpInvocation.McpInvocationContext, {
+              ...scope,
+              capabilities: new Set(["preview"] as const),
+            }),
+          );
+        expect(results).toMatchObject([{ result: { code: "capability_denied" } }]);
+      }
     }).pipe(Effect.provide(handlers));
   }),
+);
+
+it.effect(
+  "keeps a completed writer reserved until its native terminal event, including across a restart",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const first = yield* h.dag.createRun({ ...base, tasks: [agent("a"), agent("b")] });
+      const second = yield* h.dag.createRun({ ...base, tasks: [agent("c")] });
+      const a = first.tasks[0]!;
+      yield* h.complete(a);
+      expect((yield* h.snapshot(first)).tasks[1]?.status).toBe("ready");
+      expect((yield* h.snapshot(second)).tasks[0]?.status).toBe("ready");
+      yield* h.dag.handleRun(h.settle(a, "completed"));
+      const b = (yield* h.snapshot(first)).tasks[1]!;
+      expect(b.status).toBe("running");
+      expect((yield* h.snapshot(second)).tasks[0]?.status).toBe("ready");
+      yield* h.complete(b);
+      h.settle(b, "completed");
+      yield* h.dag.recover();
+      expect((yield* h.snapshot(second)).tasks[0]?.status).toBe("running");
+    }),
+);
+
+it.effect.each([
+  {
+    scenario: "dispatches a committed reply before settling recovered tasks",
+    sentBeforeCrash: false,
+  },
+  { scenario: "recovers an already dispatched reply without resending", sentBeforeCrash: true },
+])("$scenario", ({ sentBeforeCrash }) =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+    const worker = flow.tasks[0]!;
+    const question = yield* h.dag.askQuestion(
+      worker.id,
+      { to: "user", question: "Choice?" },
+      worker.threadId!,
+    );
+    h.settle(worker, "completed");
+    const stamp = question.createdAt;
+    yield* h.store.replyQuestion(question.id, "Answer", "user", stamp);
+    const messageId = MessageId.make(`dag:reply:${question.id}`);
+    const existing = sentBeforeCrash ? h.makeNative(worker.threadId!, messageId) : undefined;
+    yield* h.dag.recover();
+    expect((yield* h.snapshot(flow)).tasks[0]).toMatchObject({
+      status: "running",
+      activeRunId: existing?.id ?? `native:${messageId}`,
+    });
+    expect(yield* h.store.listPendingOutbox("worker_message")).toEqual([]);
+    yield* h.dag.recover();
+    expect(h.messages.map((input) => input.messageId)).toEqual(sentBeforeCrash ? [] : [messageId]);
+    expect(
+      (yield* h.store.findWriterHoldsByThread(worker.threadId!)).map(
+        ({ nativeRunId }) => nativeRunId,
+      ),
+    ).toEqual([existing?.id ?? `native:${messageId}`]);
+  }),
+);
+
+it.effect("exposes a failed coordinator wake and retries the same command on recovery", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+    const worker = flow.tasks[0]!;
+    h.failNotices(true);
+    const question = yield* h.dag.askQuestion(
+      worker.id,
+      { to: "coordinator", question: "Choice?" },
+      worker.threadId!,
+    );
+    expect((yield* h.dag.listInbox("user")).attention).toMatchObject([
+      {
+        kind: "delivery_failure",
+        runId: flow.run.id,
+        taskId: worker.id,
+        questionId: question.id,
+        reason: expect.stringContaining("rejected before commit"),
+      },
+    ]);
+    expect(h.notices).toHaveLength(1);
+    h.failNotices(false);
+    yield* h.dag.recover();
+    expect(h.notices).toEqual([h.notices[0], h.notices[0]]);
+    expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+  }),
+);
+
+it.effect("escalation removes a failed coordinator wake and lets the user answer", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+    const worker = flow.tasks[0]!;
+    h.failNotices(true);
+    const question = yield* h.dag.askQuestion(
+      worker.id,
+      { to: "coordinator", question: "Choice?" },
+      worker.threadId!,
+    );
+    expect((yield* h.dag.listInbox("user")).attention).toMatchObject([{ questionId: question.id }]);
+    yield* h.dag.escalateQuestion(question.id);
+    expect(yield* h.dag.listInbox("user")).toMatchObject({
+      attention: [],
+      questions: [{ id: question.id }],
+    });
+    h.failNotices(false);
+    yield* h.dag.replyQuestion(question.id, "Answer");
+    yield* h.done(worker);
+    expect((yield* h.snapshot(flow)).run.status).toBe("completed");
+    expect(
+      h.notices.filter(({ messageId }) => messageId === `dag:q_notice:${question.id}`),
+    ).toHaveLength(1);
+  }),
+);
+
+it.effect("reopen, cancel task, and cancel run clear durable attention", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const flow = yield* h.dag.createRun({
+      ...base,
+      tasks: ["reopen", "cancel", "run"].map((key) => agent(key, { workspaceAccess: "read" })),
+    });
+    for (const task of flow.tasks) yield* h.dag.handleRun(h.settle(task, "completed"));
+    const [reopen, cancel, run] = flow.tasks;
+    expect((yield* h.dag.listInbox("user")).attention.map(({ taskId }) => taskId)).toEqual([
+      reopen!.id,
+      cancel!.id,
+      run!.id,
+    ]);
+    yield* h.dag.sendToTask(reopen!.id, { message: "Resume work", reopen: true });
+    yield* h.dag.cancelTask(cancel!.id);
+    expect((yield* h.dag.listInbox("user")).attention.map(({ taskId }) => taskId)).toEqual([
+      run!.id,
+    ]);
+    yield* h.dag.cancelRun(flow.run.id);
+    expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+  }),
+);
+
+it.live(
+  "opens a v1 database without losing attention and reconstructs the legacy writer hold",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dag-migration-" });
+      const filename = path.join(directory, "dag.sqlite");
+      const h = yield* harness;
+      const flow = yield* h.dag.createRun({ ...base, tasks: [agent("attention")] });
+      const worker = flow.tasks[0]!;
+      const details = "Needs user review.";
+      yield* Effect.gen(function* () {
+        const store = yield* DagStore.DagStore;
+        yield* store.createRun(flow.run, [
+          { ...worker, status: "needs_attention", errorDetail: details },
+        ]);
+      }).pipe(Effect.provide(DagStore.layer(filename)));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DROP TABLE dag_writer_holds`;
+            yield* sql`DROP TABLE dag_outbox`;
+            yield* sql`DELETE FROM dag_schema_migrations WHERE version = 2`;
+          }),
+        );
+      }).pipe(Effect.provide(NodeSqlite.layer({ filename })));
+      yield* Effect.gen(function* () {
+        const store = yield* DagStore.DagStore;
+        expect((yield* store.listInbox("user")).attention).toMatchObject([
+          { taskId: worker.id, reason: details },
+        ]);
+        expect(yield* store.findWriterHoldsByThread(worker.threadId!)).toMatchObject([
+          { projectId, taskId: worker.id, nativeRunId: worker.activeRunId },
+        ]);
+        expect(yield* store.listPendingOutbox("worker_message")).toEqual([]);
+      }).pipe(Effect.provide(DagStore.layer(filename)));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -88,6 +88,10 @@ it("keeps the shared writer reserved while it waits for a reply", () => {
     reader,
     worktree,
   ]);
+  expect(selectDispatchableTasks(run, [writer, reader, worktree], [], true)).toEqual([
+    reader,
+    worktree,
+  ]);
   expect(
     selectDispatchableTasks({ ...run, maxConcurrency: 1 }, [writer, reader, worktree]),
   ).toEqual([writer]);

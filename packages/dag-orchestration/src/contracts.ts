@@ -136,13 +136,29 @@ export const DagGate = Schema.Struct({
   decidedAt: Schema.NullOr(Schema.String),
 });
 export type DagGate = typeof DagGate.Type;
+export const DagAttentionItem = Schema.Struct({
+  kind: Schema.Literals(["task_attention", "delivery_failure"]),
+  runId: DagRunId,
+  runTitle: Text,
+  taskId: Schema.NullOr(DagTaskId),
+  taskKey: Schema.NullOr(Text),
+  taskTitle: Schema.NullOr(Text),
+  threadId: Schema.NullOr(ThreadId),
+  questionId: Schema.NullOr(DagQuestionId),
+  gateId: Schema.NullOr(DagGateId),
+  reason: Text,
+  updatedAt: Schema.String,
+});
+export type DagAttentionItem = typeof DagAttentionItem.Type;
 export const DagInboxSnapshot = Schema.Struct({
   questions: Schema.Array(DagQuestion),
   gates: Schema.Array(DagGate),
+  attention: Schema.Array(DagAttentionItem),
 });
 export type DagInboxSnapshot = typeof DagInboxSnapshot.Type;
 export const DagRunSnapshot = Schema.Struct({
-  ...DagInboxSnapshot.fields,
+  questions: Schema.Array(DagQuestion),
+  gates: Schema.Array(DagGate),
   run: DagRun,
   tasks: Schema.Array(DagTask),
   deps: Schema.Array(DagTaskDep),

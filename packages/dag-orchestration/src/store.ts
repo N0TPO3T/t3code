@@ -1,3 +1,4 @@
+import { MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -7,7 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as C from "./contracts.ts";
 import { validateDagEdges } from "./graph.ts";
 
-const migration = [
+const migrationV1 = [
   `CREATE TABLE dag_runs (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, objective TEXT NOT NULL, project_id TEXT NOT NULL,
     coordinator_thread_id TEXT, dispatch_mode TEXT NOT NULL DEFAULT 'auto',
@@ -57,6 +58,79 @@ const migration = [
   `CREATE UNIQUE INDEX dag_gate_wait ON dag_gates(task_id) WHERE status IN ('pending','open')`,
 ];
 
+const migrationV2 = [
+  `CREATE TABLE dag_writer_holds (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES dag_runs(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL, thread_id TEXT NOT NULL, native_run_id TEXT, created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX dag_writer_holds_project ON dag_writer_holds(project_id)`,
+  `CREATE INDEX dag_writer_holds_thread ON dag_writer_holds(thread_id, native_run_id)`,
+  `INSERT INTO dag_writer_holds
+    SELECT 'legacy:' || t.id, r.project_id, t.run_id, t.id, t.thread_id, t.active_run_id, t.created_at
+    FROM dag_tasks t JOIN dag_runs r ON r.id = t.run_id
+    WHERE t.kind = 'agent' AND t.workspace_mode = 'shared' AND t.workspace_access = 'write'
+      AND t.thread_id IS NOT NULL`,
+  `CREATE TABLE dag_outbox (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES dag_runs(id) ON DELETE CASCADE,
+    task_id TEXT, question_id TEXT, gate_id TEXT, target_thread_id TEXT NOT NULL,
+    command_id TEXT NOT NULL, message_id TEXT NOT NULL, text TEXT NOT NULL, send_mode TEXT NOT NULL,
+    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX dag_outbox_pending ON dag_outbox(status, kind, created_at)`,
+  `CREATE INDEX dag_outbox_run ON dag_outbox(run_id, status)`,
+];
+
+const WriterHold = Schema.Struct({
+  id: Schema.String,
+  projectId: ProjectId,
+  runId: C.DagRunId,
+  taskId: C.DagTaskId,
+  threadId: ThreadId,
+  nativeRunId: Schema.NullOr(RunId),
+  createdAt: Schema.String,
+});
+const Outbox = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["worker_message", "coordinator_notice"]),
+  runId: C.DagRunId,
+  taskId: Schema.NullOr(C.DagTaskId),
+  questionId: Schema.NullOr(C.DagQuestionId),
+  gateId: Schema.NullOr(C.DagGateId),
+  targetThreadId: ThreadId,
+  commandId: Schema.String,
+  messageId: MessageId,
+  text: Schema.String,
+  sendMode: Schema.Literals(["queue", "auto", "steer", "restart", "queue_after_active"]),
+  status: Schema.Literals(["pending", "delivered", "failed", "cancelled"]),
+  attempts: Schema.Int,
+  lastError: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type DagOutboxEntry = typeof Outbox.Type;
+
+export function makeOutbox(
+  key: string,
+  input: Omit<
+    DagOutboxEntry,
+    "id" | "commandId" | "messageId" | "status" | "attempts" | "lastError" | "updatedAt"
+  >,
+): DagOutboxEntry {
+  return {
+    ...input,
+    id: `outbox:${key}`,
+    commandId: `dag:${key}`,
+    messageId: MessageId.make(`dag:${key}`),
+    status: "pending",
+    attempts: 0,
+    lastError: null,
+    updatedAt: input.createdAt,
+  };
+}
+
 export class DagConflict extends Schema.TaggedError<
   DagConflict,
   { readonly brand: unique symbol }
@@ -88,6 +162,9 @@ const decodeTask = Schema.decodeUnknownSync(C.DagTask);
 const decodeQuestion = Schema.decodeUnknownSync(C.DagQuestion);
 const decodeGate = Schema.decodeUnknownSync(C.DagGate);
 const depRow = Schema.decodeUnknownSync(C.DagTaskDep);
+const decodeHold = Schema.decodeUnknownSync(WriterHold);
+const decodeOutbox = Schema.decodeUnknownSync(Outbox);
+const decodeAttention = Schema.decodeUnknownSync(C.DagAttentionItem);
 const taskRow = (row: Record<string, unknown>) =>
   decodeTask({
     ...rowFields(row),
@@ -152,11 +229,16 @@ const make = Effect.gen(function* () {
       const versions = yield* sql<{
         version: number;
       }>`SELECT version FROM dag_schema_migrations ORDER BY version`;
-      if (versions.length === 1 && versions[0]?.version === 1) return;
-      if (versions.length)
+      if (versions.some(({ version }, index) => version !== index + 1) || versions.length > 2)
         return yield* new DagConflict({ message: "Unsupported DAG database version." });
-      for (const statement of migration) yield* sql.unsafe(statement);
-      yield* sql`INSERT INTO dag_schema_migrations VALUES (1)`;
+      if (versions.length === 0) {
+        for (const statement of migrationV1) yield* sql.unsafe(statement);
+        yield* sql`INSERT INTO dag_schema_migrations VALUES (1)`;
+      }
+      if (versions.length < 2) {
+        for (const statement of migrationV2) yield* sql.unsafe(statement);
+        yield* sql`INSERT INTO dag_schema_migrations VALUES (2)`;
+      }
     }),
   );
 
@@ -261,6 +343,64 @@ const make = Effect.gen(function* () {
     if (!row) return yield* new DagConflict({ message: `Task ${id} is no longer ${expected}.` });
     return taskRow(row);
   });
+  const putOutbox = Effect.fn("DagStore.putOutbox")(function* (entry: DagOutboxEntry) {
+    yield* sql`INSERT INTO dag_outbox ${sql.insert(columns(entry))}`;
+    return entry;
+  });
+  const updateOutbox = Effect.fn("DagStore.updateOutbox")(function* (
+    id: string,
+    status: DagOutboxEntry["status"],
+    stamp: string,
+    error: string | null = null,
+  ) {
+    yield* sql`UPDATE dag_outbox SET status = ${status}, updated_at = ${stamp}, last_error = ${error},
+      attempts = attempts + ${error === null ? 0 : 1} WHERE id = ${id} AND status = 'pending'`;
+  });
+  const listPendingOutbox = Effect.fn("DagStore.listPendingOutbox")(function* (
+    kind: DagOutboxEntry["kind"],
+    runId?: C.DagRunId,
+  ) {
+    const rows =
+      runId === undefined
+        ? yield* sql`SELECT * FROM dag_outbox WHERE status = 'pending' AND kind = ${kind} ORDER BY rowid`
+        : yield* sql`SELECT * FROM dag_outbox WHERE run_id = ${runId} AND status = 'pending' AND kind = ${kind} ORDER BY rowid`;
+    return rows.map((row) => decodeOutbox(rowFields(row)));
+  });
+  const cancelRunOutbox = Effect.fn("DagStore.cancelRunOutbox")(function* (runId: C.DagRunId) {
+    yield* sql`UPDATE dag_outbox SET status = 'cancelled' WHERE run_id = ${runId} AND status = 'pending'`;
+  });
+  const cancelQuestionNotice = Effect.fn("DagStore.cancelQuestionNotice")(function* (
+    id: C.DagQuestionId,
+  ) {
+    yield* sql`UPDATE dag_outbox SET status = 'cancelled'
+      WHERE question_id = ${id} AND kind = 'coordinator_notice' AND status = 'pending'`;
+  });
+  const putWriterHold = Effect.fn("DagStore.putWriterHold")(function* (
+    hold: typeof WriterHold.Type,
+  ) {
+    yield* sql`INSERT INTO dag_writer_holds ${sql.insert(columns(hold))} ON CONFLICT(id) DO UPDATE SET native_run_id = excluded.native_run_id`;
+  });
+  const removeWriterHold = Effect.fn("DagStore.removeWriterHold")(function* (id: string) {
+    yield* sql`DELETE FROM dag_writer_holds WHERE id = ${id}`;
+  });
+  const listWriterHolds = Effect.fn("DagStore.listWriterHolds")(function* () {
+    return (yield* sql`SELECT * FROM dag_writer_holds ORDER BY rowid`).map((row) =>
+      decodeHold(rowFields(row)),
+    );
+  });
+  const findWriterHoldsByThread = Effect.fn("DagStore.findWriterHoldsByThread")(function* (
+    threadId: ThreadId,
+  ) {
+    return (yield* sql`SELECT * FROM dag_writer_holds WHERE thread_id = ${threadId}`).map((row) =>
+      decodeHold(rowFields(row)),
+    );
+  });
+  const projectHasWriterHold = Effect.fn("DagStore.projectHasWriterHold")(function* (
+    projectId: ProjectId,
+  ) {
+    const rows = yield* sql`SELECT 1 FROM dag_writer_holds WHERE project_id = ${projectId} LIMIT 1`;
+    return rows.length !== 0;
+  });
   const createQuestion = Effect.fn("DagStore.createQuestion")(function* (question: C.DagQuestion) {
     yield* transitionTask(question.taskId, "running", { status: "waiting_answer" });
     yield* sql`INSERT INTO dag_questions ${sql.insert(questionColumns(question))}`;
@@ -271,8 +411,9 @@ const make = Effect.gen(function* () {
       yield* sql`UPDATE dag_questions SET target = 'user', status = 'escalated' WHERE id = ${id} AND status = 'open' AND target = 'coordinator' RETURNING *`;
     if (!row)
       return yield* new DagConflict({ message: `Question ${id} is not open for the coordinator.` });
+    yield* cancelQuestionNotice(id);
     return questionRow(row);
-  });
+  }, sql.withTransaction);
   const replyQuestion = Effect.fn("DagStore.replyQuestion")(function* (
     id: C.DagQuestionId,
     answer: string,
@@ -289,11 +430,26 @@ const make = Effect.gen(function* () {
       status: "running",
       activeRunId: null,
     });
+    yield* cancelQuestionNotice(id);
+    yield* putOutbox(
+      makeOutbox(`reply:${id}`, {
+        kind: "worker_message",
+        runId: question.runId,
+        taskId: question.taskId,
+        questionId: id,
+        gateId: null,
+        targetThreadId: question.fromThreadId,
+        text: `Answer to DAG question ${id}: ${answer}`,
+        sendMode: "queue",
+        createdAt: now,
+      }),
+    );
     return question;
   }, sql.withTransaction);
   const closeWaits = Effect.fn("DagStore.closeWaits")(function* (taskId: C.DagTaskId) {
     yield* sql`UPDATE dag_questions SET status = 'withdrawn' WHERE task_id = ${taskId} AND status IN ('open','escalated')`;
     yield* sql`UPDATE dag_gates SET status = 'cancelled' WHERE task_id = ${taskId} AND status IN ('pending','open')`;
+    yield* sql`UPDATE dag_outbox SET status = 'cancelled' WHERE task_id = ${taskId} AND status = 'pending'`;
   }, sql.withTransaction);
   const createGate = Effect.fn("DagStore.createGate")(function* (gate: C.DagGate) {
     yield* sql`INSERT INTO dag_gates ${sql.insert(gateColumns(gate))}`;
@@ -306,8 +462,12 @@ const make = Effect.gen(function* () {
     const [row] =
       yield* sql`UPDATE dag_gates SET ${sql.update(gateColumns(patch))} WHERE id = ${id} AND status = ${expected} RETURNING *`;
     if (!row) return yield* new DagConflict({ message: `Gate ${id} is no longer ${expected}.` });
+    if (expected === "open" && patch.status !== undefined && patch.status !== "open") {
+      yield* sql`UPDATE dag_outbox SET status = 'cancelled'
+        WHERE gate_id = ${id} AND kind = 'coordinator_notice' AND status = 'pending'`;
+    }
     return gateRow(row);
-  });
+  }, sql.withTransaction);
   const listRuns = Effect.fn("DagStore.listRuns")(function* () {
     return (yield* sql`SELECT * FROM dag_runs ORDER BY rowid DESC`).map((row) =>
       runRow(rowFields(row)),
@@ -336,7 +496,27 @@ const make = Effect.gen(function* () {
     );
   });
   const listInbox = Effect.fn("DagStore.listInbox")(function* (target: C.DagQuestion["target"]) {
+    const attention = (yield* sql`
+      SELECT 'task_attention' AS kind, r.id AS run_id, r.title AS run_title, t.id AS task_id,
+        t.key AS task_key, t.title AS task_title, t.thread_id, NULL AS question_id, NULL AS gate_id,
+        COALESCE(NULLIF(trim(t.error_detail), ''), 'Task requires attention.') AS reason,
+        COALESCE(t.ended_at, t.started_at, t.created_at) AS updated_at
+      FROM dag_tasks t JOIN dag_runs r ON r.id = t.run_id
+      WHERE t.status = 'needs_attention' AND r.status <> 'cancelled' ORDER BY t.rowid
+    `).map((row) => decodeAttention(rowFields(row)));
+    if (target === "user") {
+      for (const row of yield* sql`
+        SELECT 'delivery_failure' AS kind, r.id AS run_id, r.title AS run_title, o.task_id,
+          t.key AS task_key, t.title AS task_title, o.target_thread_id AS thread_id, o.question_id,
+          o.gate_id, o.last_error AS reason, o.updated_at
+        FROM dag_outbox o JOIN dag_runs r ON r.id = o.run_id LEFT JOIN dag_tasks t ON t.id = o.task_id
+        WHERE o.kind = 'coordinator_notice' AND o.status = 'pending' AND o.attempts > 0
+          AND o.last_error IS NOT NULL AND r.status <> 'cancelled' ORDER BY o.rowid
+      `)
+        attention.push(decodeAttention(rowFields(row)));
+    }
     return {
+      attention,
       questions:
         (yield* sql`SELECT * FROM dag_questions WHERE target = ${target} AND status IN ('open','escalated') ORDER BY rowid`).map(
           questionRow,
@@ -368,6 +548,15 @@ const make = Effect.gen(function* () {
     listRecoverableTasks,
     findThreadTask,
     listProjectActiveTasks,
+    putOutbox,
+    updateOutbox,
+    listPendingOutbox,
+    cancelRunOutbox,
+    putWriterHold,
+    removeWriterHold,
+    listWriterHolds,
+    findWriterHoldsByThread,
+    projectHasWriterHold,
     listInbox,
     transaction: sql.withTransaction,
   };

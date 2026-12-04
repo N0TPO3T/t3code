@@ -74,9 +74,11 @@ export function selectDispatchableTasks(
   run: DagRun,
   tasks: readonly DagTask[],
   projectTasks = tasks,
+  projectHasWriterHold = false,
 ): DagTask[] {
   let slots = run.maxConcurrency - tasks.filter(occupiesSlot).length;
-  let writer = projectTasks.some((task) => isSharedWriter(task) && occupiesSlot(task));
+  let writer =
+    projectHasWriterHold || projectTasks.some((task) => isSharedWriter(task) && occupiesSlot(task));
   const selected: DagTask[] = [];
   for (const task of tasks) {
     if (slots <= 0) break;

@@ -47,13 +47,18 @@ From the repository root with a clean worktree and the `upstream` remote configu
 
 ```sh
 git fetch upstream
+old_omp=$(git rev-parse feat/omp-provider)
 git checkout feat/omp-provider
 git rebase upstream/main
 ```
 
 Resolve registration conflicts by keeping upstream's registry shape and reapplying the OMP entry. On manifest conflicts, retain the OMP compatibility entry and bump `updatedAt` in `apps/server/src/provider/model-manifest.json` so the bundled manifest is newer than upstream's cached copy.
 
-After updating `feat/omp-provider`, rebase `feat/dag-orchestration` onto it. Keep the DAG HTTP, reactor, and MCP hooks in the server composition layer. Check that none of the persistence migrations, core orchestration, or WebSocket contracts changed relative to `feat/omp-provider`.
+Keep the DAG HTTP, reactor, and MCP hooks in the server composition layer. Rebase the DAG commits, not the old OMP commits:
+
+```sh
+git rebase --onto feat/omp-provider "$old_omp" feat/dag-orchestration
+```
 
 After resolving manifests, regenerate the lockfile and mobile icon:
 
@@ -78,7 +83,17 @@ git diff --exit-code upstream/main -- packages/provider-acp packages/provider-pi
 
 Use an isolated T3 state directory and OMP workspace for smoke tests. Compare explicit and auto-discovered status; switch model and thinking level; accept and decline tool requests; interrupt a streaming turn and resume it. Test OMP as both the caller and the destination of `delegate_task` and in cross-provider handoff. Never point a test server at `~/.t3/userdata`.
 
-On the DAG branch, run `vp test run packages/dag-orchestration apps/server/src/dag apps/server/src/provider/AgentContextBudget.test.ts`. In isolated T3 state, check that an OMP worker can ask and resume after a reply, and that a gate blocks its dependent until approved. The default shared workspace creates no worktree.
+On `feat/dag-orchestration`, run the DAG checks and verify the isolation boundary:
+
+```sh
+. "$HOME/.config/vite-plus/env"
+vp test run packages/dag-orchestration apps/server/src/dag apps/server/src/provider/AgentContextBudget.test.ts
+vp run --filter @t3tools/dag-orchestration --filter t3 typecheck
+git diff --exit-code feat/omp-provider -- apps/server/src/persistence/Migrations.ts apps/server/src/persistence/Migrations apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/orchestration-v2/ProjectionStore.ts packages/contracts/src/orchestrationV2.ts packages/contracts/src/rpc.ts apps/server/src/ws.ts packages/provider-acp packages/provider-pi packages/provider-acp-registry packages/provider-omp
+git diff --exit-code feat/omp-provider -- apps/web
+```
+
+In isolated T3 state, check that an OMP worker can ask and resume after a reply, and that a gate blocks its dependent until approved. The default shared workspace creates no worktree.
 
 OMP 19.3.0 advertised HTTP MCP and called `delegate_task` through T3's authenticated streamable HTTP endpoint in an isolated adapter smoke. Keep HTTP enabled; the shared ACP runtime negotiates the transport. The smoke verified the tool transport and handler, not child orchestration.
 

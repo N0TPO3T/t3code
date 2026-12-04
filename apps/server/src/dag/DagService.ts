@@ -13,7 +13,13 @@ import {
   occupiesSlot,
   selectDispatchableTasks,
 } from "@t3tools/dag-orchestration/graph";
-import { DagConflict, DagNotFound, DagStore } from "@t3tools/dag-orchestration/store";
+import {
+  DagConflict,
+  DagNotFound,
+  DagStore,
+  makeOutbox,
+  type DagOutboxEntry,
+} from "@t3tools/dag-orchestration/store";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -137,40 +143,107 @@ const make = Effect.gen(function* () {
     return thread;
   });
 
-  const notify = Effect.fn("DagService.notify")(function* (run: C.DagRun, text: string) {
-    if (run.coordinatorThreadId === null) return;
-    const id = yield* random.uuidV4();
-    yield* orchestrator
-      .dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make(`dag:${id}`),
-        messageId: MessageId.make(`dag:${id}`),
-        threadId: run.coordinatorThreadId,
+  const queueNotice = Effect.fn("DagService.queueNotice")(function* (
+    run: C.DagRun,
+    text: string,
+    related?: Partial<Pick<DagOutboxEntry, "taskId" | "questionId" | "gateId">>,
+    key?: string,
+  ) {
+    if (!run.coordinatorThreadId || run.status === "cancelled") return;
+    return yield* store.putOutbox(
+      makeOutbox(key ?? `notice:${yield* random.uuidV4()}`, {
+        kind: "coordinator_notice",
+        runId: run.id,
+        taskId: related?.taskId ?? null,
+        questionId: related?.questionId ?? null,
+        gateId: related?.gateId ?? null,
+        targetThreadId: run.coordinatorThreadId,
         text,
+        sendMode: "queue_after_active",
+        createdAt: yield* now,
+      }),
+    );
+  });
+
+  const deliverCoordinatorOutbox = Effect.fn("DagService.deliverCoordinatorOutbox")(function* (
+    run: C.DagRun,
+    entry: DagOutboxEntry,
+  ) {
+    if (run.status === "cancelled") {
+      yield* store.updateOutbox(entry.id, "cancelled", yield* now);
+      return;
+    }
+    if (entry.questionId) {
+      const question = yield* store.getQuestion(entry.questionId);
+      if (question.status !== "open" || question.target !== "coordinator") {
+        yield* store.updateOutbox(entry.id, "cancelled", yield* now);
+        return;
+      }
+    }
+    if (entry.gateId) {
+      const gate = yield* store.getGate(entry.gateId);
+      if (gate.status !== "open" || gate.owner !== "coordinator") {
+        yield* store.updateOutbox(entry.id, "cancelled", yield* now);
+        return;
+      }
+    }
+    const delivery = yield* Effect.gen(function* () {
+      const { runs } = yield* projections.getThreadRecords(entry.targetThreadId, ["runs"]);
+      if (runs.some((native) => native.userMessageId === entry.messageId)) return;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(entry.commandId),
+        messageId: entry.messageId,
+        threadId: entry.targetThreadId,
+        text: entry.text,
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
         createdBy: "agent",
         creationSource: "server",
-      })
-      .pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("DAG coordinator wake failed", { runId: run.id, cause }),
-        ),
+      });
+    }).pipe(Effect.result);
+    if (delivery._tag === "Success") {
+      yield* store.updateOutbox(entry.id, "delivered", yield* now);
+    } else {
+      const cause = delivery.failure;
+      yield* store.updateOutbox(
+        entry.id,
+        "pending",
+        yield* now,
+        cause.message.trim() || "Coordinator wake failed.",
       );
+      yield* PubSub.publish(events, {
+        type: "needs_attention",
+        runId: run.id,
+        ...(entry.taskId ? { taskId: entry.taskId } : {}),
+        ...(entry.questionId ? { questionId: entry.questionId } : {}),
+        ...(entry.gateId ? { gateId: entry.gateId } : {}),
+      });
+      yield* Effect.logWarning("DAG coordinator wake failed", { runId: run.id, cause });
+    }
+  });
+
+  const deliverNotices = Effect.fn("DagService.deliverNotices")(function* (run: C.DagRun) {
+    for (const entry of yield* store.listPendingOutbox("coordinator_notice", run.id))
+      yield* deliverCoordinatorOutbox(run, entry);
   });
 
   const settleStatus = Effect.fn("DagService.settleStatus")(function* (runId: C.DagRunId) {
     const snapshot = yield* store.getRunSnapshot(runId);
     const status = computeRunStatus(snapshot);
     if (status !== snapshot.run.status) {
-      yield* store.setRunStatus(runId, status, yield* now);
-      if (status === "completed" || status === "failed") {
-        const succeeded = snapshot.tasks.filter((task) => task.status === "succeeded").length;
-        yield* notify(
-          snapshot.run,
-          `DAG ${runId} ${status}: ${succeeded}/${snapshot.tasks.length} tasks succeeded. Inspect run_show for details.`,
-        );
-      }
+      yield* store.transaction(
+        Effect.gen(function* () {
+          yield* store.setRunStatus(runId, status, yield* now);
+          if (status === "completed" || status === "failed") {
+            const succeeded = snapshot.tasks.filter((task) => task.status === "succeeded").length;
+            yield* queueNotice(
+              snapshot.run,
+              `DAG ${runId} ${status}: ${succeeded}/${snapshot.tasks.length} tasks succeeded. Inspect run_show for details.`,
+            );
+          }
+        }),
+      );
     }
     yield* PubSub.publish(events, { type: "run_changed", runId });
   });
@@ -186,16 +259,25 @@ const make = Effect.gen(function* () {
         gateId: gate.id,
         taskId: gate.taskId,
       });
-    } else {
-      yield* notify(
-        run,
-        `DAG ${run.id} requires a decision: ${gate.title}\n${gate.prompt}\nUse gate_decide with gateId ${gate.id} and choice (${gate.choices.map(({ id }) => id).join(", ")}).`,
-      );
     }
   });
 
+  const queueGateNotice = Effect.fn("DagService.queueGateNotice")(function* (
+    run: C.DagRun,
+    gate: C.DagGate,
+  ) {
+    if (gate.owner !== "coordinator") return;
+    const suffix = gate.decidedAt === null ? "" : `:${yield* random.uuidV4()}`;
+    yield* queueNotice(
+      run,
+      `DAG ${run.id} requires a decision: ${gate.title}\n${gate.prompt}\nUse gate_decide with gateId ${gate.id} and choice (${gate.choices.map(({ id }) => id).join(", ")}).`,
+      { taskId: gate.taskId, gateId: gate.id },
+      `gate_notice:${gate.id}${suffix}`,
+    );
+  });
+
   const unlock = Effect.fn("DagService.unlock")(function* (runId: C.DagRunId) {
-    const { run, ready, opened } = yield* store.transaction(
+    const { run, opened } = yield* store.transaction(
       Effect.gen(function* () {
         const { run, tasks, deps, gates } = yield* store.getRunSnapshot(runId);
         const ready: C.DagTask[] = [];
@@ -205,26 +287,29 @@ const make = Effect.gen(function* () {
           const gate = gates.find((gate) => gate.taskId === task.id && gate.status === "pending");
           if (gate) {
             yield* store.transitionTask(task.id, "pending", { status: "waiting_gate" });
-            opened.push(
-              yield* store.transitionGate(gate.id, "pending", {
-                status: "open",
-                openedAt: yield* now,
-              }),
-            );
+            const open = yield* store.transitionGate(gate.id, "pending", {
+              status: "open",
+              openedAt: yield* now,
+            });
+            yield* queueGateNotice(run, open);
+            opened.push(open);
           } else {
             ready.push(yield* store.transitionTask(task.id, "pending", { status: "ready" }));
           }
+        }
+        if (ready.some((task) => task.threadId === null) && run.dispatchMode === "coordinator") {
+          yield* queueNotice(
+            run,
+            `DAG ${runId} has ready tasks: ${ready
+              .filter((task) => task.threadId === null)
+              .map(({ key, id }) => `${key} (${id})`)
+              .join(", ")}. Use task_start.`,
+          );
         }
         return { run, ready, opened };
       }),
     );
     for (const gate of opened) yield* announceGate(run, gate);
-    if (ready.length && run.dispatchMode === "coordinator") {
-      yield* notify(
-        run,
-        `DAG ${runId} has ready tasks: ${ready.map(({ key, id }) => `${key} (${id})`).join(", ")}. Use task_start.`,
-      );
-    }
   });
 
   const markAttention = Effect.fn("DagService.markAttention")(function* (
@@ -233,15 +318,170 @@ const make = Effect.gen(function* () {
     detail: string,
     status: "needs_attention" | "failed" = "needs_attention",
   ) {
-    yield* store.transitionTask(task.id, task.status, {
-      status,
-      errorDetail: detail,
-      endedAt: yield* now,
-    });
+    yield* store.transaction(
+      Effect.gen(function* () {
+        yield* store.transitionTask(task.id, task.status, {
+          status,
+          errorDetail: detail,
+          endedAt: yield* now,
+        });
+        yield* queueNotice(
+          run,
+          `DAG task ${task.key} (${task.id}): ${detail} Inspect its thread or use task_retry.`,
+          { taskId: task.id },
+        );
+      }),
+    );
     yield* PubSub.publish(events, { type: "needs_attention", runId: run.id, taskId: task.id });
-    yield* notify(
-      run,
-      `DAG task ${task.key} (${task.id}): ${detail} Inspect its thread or use task_retry.`,
+  });
+
+  const nativeRuns = Effect.fn("DagService.nativeRuns")(function* (threadId: ThreadId) {
+    const records = yield* projections.getThreadRecords(threadId, ["runs"]).pipe(
+      Effect.catchTags({
+        ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+      }),
+    );
+    return records.runs;
+  });
+
+  const releaseSettledHolds = Effect.fn("DagService.releaseSettledHolds")(function* (
+    threadId: ThreadId,
+  ) {
+    const holds = yield* store.findWriterHoldsByThread(threadId);
+    if (!holds.length) return;
+    const runs = yield* nativeRuns(threadId);
+    for (const hold of holds) {
+      const active = runs.find(
+        (native) =>
+          !Threads.isTerminalRunStatus(native.status) &&
+          (hold.nativeRunId === null || native.id === hold.nativeRunId),
+      );
+      if (!active) yield* store.removeWriterHold(hold.id);
+      else if (hold.nativeRunId === null)
+        yield* store.putWriterHold({ ...hold, nativeRunId: active.id });
+    }
+  });
+
+  const recordCompletion = Effect.fn("DagService.recordCompletion")(function* (
+    run: C.DagRun,
+    task: C.DagTask,
+    input: typeof C.CompleteInput.Type,
+  ) {
+    return yield* store.transaction(
+      Effect.gen(function* () {
+        const finished = yield* store.transitionTask(task.id, "running", {
+          status: input.outcome,
+          resultSummary: input.summary,
+          artifacts: input.artifacts ?? [],
+          endedAt: yield* now,
+        });
+        if (input.outcome === "failed") {
+          yield* queueNotice(run, `DAG task ${task.key} (${task.id}) failed: ${input.summary}`, {
+            taskId: task.id,
+          });
+        }
+        return finished;
+      }),
+    );
+  });
+
+  const settleNative = Effect.fn("DagService.settleNative")(function* (
+    run: C.DagRun,
+    task: C.DagTask,
+    native: OrchestrationV2Run,
+  ) {
+    if (native.status === "completed" && task.completionPolicy === "turn_end") {
+      const { turnItems } = yield* projections.getThreadRecords(native.threadId, ["turnItems"]);
+      const summary = turnItems
+        .flatMap((item) =>
+          item.runId === native.id && item.type === "assistant_message" ? [item.text] : [],
+        )
+        .join("\n")
+        .trim();
+      yield* recordCompletion(run, task, {
+        outcome: "succeeded",
+        summary: summary || "Worker turn completed.",
+      });
+    } else {
+      yield* markAttention(
+        run,
+        task,
+        `Worker turn ${native.status} without task_done.`,
+        native.status === "failed" ? "failed" : "needs_attention",
+      );
+    }
+  });
+
+  const reserveWriter = Effect.fn("DagService.reserveWriter")(function* (
+    run: C.DagRun,
+    task: C.DagTask,
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) {
+    if (isSharedWriter(task))
+      yield* store.putWriterHold({
+        id: messageId,
+        projectId: run.projectId,
+        runId: run.id,
+        taskId: task.id,
+        threadId,
+        nativeRunId: null,
+        createdAt: yield* now,
+      });
+  });
+
+  const bindNative = Effect.fn("DagService.bindNative")(function* (
+    run: C.DagRun,
+    task: C.DagTask,
+    messageId: MessageId,
+    native: OrchestrationV2Run,
+    entry?: DagOutboxEntry,
+  ) {
+    const terminal = Threads.isTerminalRunStatus(native.status);
+    yield* store.transaction(
+      Effect.gen(function* () {
+        if (isSharedWriter(task)) {
+          if (terminal) yield* store.removeWriterHold(messageId);
+          else
+            yield* store.putWriterHold({
+              id: messageId,
+              projectId: run.projectId,
+              runId: run.id,
+              taskId: task.id,
+              threadId: native.threadId,
+              nativeRunId: native.id,
+              createdAt: yield* now,
+            });
+        }
+        yield* store.transitionTask(task.id, task.status, {
+          activeRunId: terminal ? null : native.id,
+        });
+        if (entry) yield* store.updateOutbox(entry.id, "delivered", yield* now);
+        if (terminal) yield* settleNative(run, task, native);
+      }),
+    );
+  });
+
+  const queueWorker = Effect.fn("DagService.queueWorker")(function* (
+    task: C.DagTask,
+    key: string,
+    text: string,
+    sendMode: Threads.ThreadManagementSendMode,
+    gateId: C.DagGateId | null = null,
+  ) {
+    if (!task.threadId) return yield* conflict("Task has no worker thread.");
+    return yield* store.putOutbox(
+      makeOutbox(key, {
+        kind: "worker_message",
+        runId: task.runId,
+        taskId: task.id,
+        targetThreadId: task.threadId,
+        questionId: null,
+        gateId,
+        text,
+        sendMode,
+        createdAt: yield* now,
+      }),
     );
   });
 
@@ -265,6 +505,7 @@ const make = Effect.gen(function* () {
     task: C.DagTask,
     message: string,
     mode: Threads.ThreadManagementSendMode,
+    ids: { commandId: string; messageId: MessageId },
   ) {
     if (task.threadId === null) return yield* conflict("Task has no worker thread.");
     const thread = yield* coordinator(task.threadId);
@@ -280,19 +521,75 @@ const make = Effect.gen(function* () {
       ),
       held: undefined,
     });
-    const id = yield* random.uuidV4();
-    const sent = yield* threads.sendToThread({
-      projectId: run.projectId,
-      threadId: task.threadId,
-      commandId: CommandId.make(`dag:${id}`),
-      messageId: MessageId.make(`dag:${id}`),
-      text: message,
-      mode,
-      attachments: [],
-      createdBy: "agent",
-      creationSource: "server",
-    });
-    yield* store.transitionTask(task.id, task.status, { activeRunId: sent.run.id });
+    const threadId = task.threadId;
+    yield* reserveWriter(run, task, threadId, ids.messageId);
+    const sent = yield* threads
+      .sendToThread({
+        projectId: run.projectId,
+        threadId,
+        commandId: CommandId.make(ids.commandId),
+        messageId: ids.messageId,
+        text: message,
+        mode,
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+      })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            const existing = (yield* nativeRuns(threadId)).find(
+              (item) => item.userMessageId === ids.messageId,
+            );
+            if (existing) return { run: existing };
+            if (isSharedWriter(task)) yield* store.removeWriterHold(ids.messageId);
+            return yield* error;
+          }),
+        ),
+      );
+    return sent.run;
+  });
+
+  const deliverWorkerOutbox = Effect.fn("DagService.deliverWorkerOutbox")(function* (
+    run: C.DagRun,
+    entry: DagOutboxEntry,
+  ) {
+    if (!entry.taskId || run.status === "cancelled") {
+      yield* store.updateOutbox(entry.id, "cancelled", yield* now);
+      return;
+    }
+    const task = yield* store.getTask(entry.taskId);
+    if (task.status !== "running" || task.threadId !== entry.targetThreadId) {
+      yield* store.updateOutbox(entry.id, "cancelled", yield* now);
+      return;
+    }
+    const delivery = yield* Effect.gen(function* () {
+      const existing = (yield* nativeRuns(entry.targetThreadId)).find(
+        (native) => native.userMessageId === entry.messageId,
+      );
+      if (existing) return existing;
+      if (entry.sendMode === "queue_after_active")
+        return yield* conflict("Invalid worker delivery mode.");
+      return yield* dispatchToWorker(run, task, entry.text, entry.sendMode, entry);
+    }).pipe(Effect.result);
+    if (delivery._tag === "Success") {
+      yield* bindNative(run, task, entry.messageId, delivery.success, entry);
+    } else {
+      const reason = delivery.failure.message;
+      yield* store.transaction(
+        Effect.gen(function* () {
+          yield* store.updateOutbox(entry.id, "failed", yield* now, reason);
+          yield* markAttention(run, task, `Worker message delivery failed: ${reason}`);
+        }),
+      );
+    }
+  });
+
+  const deliverWorkerMessages = Effect.fn("DagService.deliverWorkerMessages")(function* (
+    run: C.DagRun,
+  ) {
+    for (const entry of yield* store.listPendingOutbox("worker_message", run.id))
+      yield* deliverWorkerOutbox(run, entry);
   });
 
   const launchTask = Effect.fn("DagService.launchTask")(function* (
@@ -302,33 +599,42 @@ const make = Effect.gen(function* () {
     const { run, tasks, deps } = snapshot;
     const threadId = task.threadId ?? ThreadId.make(`dag_worker_${yield* random.uuidV4()}`);
     const stamp = yield* now;
-    const running = yield* store.transitionTask(task.id, "ready", {
-      status: "running",
+    const start = {
+      status: "running" as const,
       threadId,
       activeRunId: null,
       startedAt: stamp,
       endedAt: null,
-    });
+    };
+    if (task.threadId) {
+      const gate = snapshot.gates.find(
+        (candidate) =>
+          candidate.status === "pending" &&
+          candidate.decisionChoice !== null &&
+          (candidate.reworkTargetTaskIds?.includes(task.id) ??
+            deps.some((dep) => dep.taskId === candidate.taskId && dep.dependsOnTaskId === task.id)),
+      );
+      yield* store.transaction(
+        Effect.gen(function* () {
+          const running = yield* store.transitionTask(task.id, "ready", start);
+          if (gate) {
+            yield* queueWorker(
+              running,
+              `rework:${task.id}:${task.attempt}`,
+              `DAG gate ${gate.title} requested rework: ${gate.decisionReason ?? gate.decisionChoice}`,
+              "queue",
+              gate.id,
+            );
+          } else {
+            yield* markAttention(run, running, "The worker's rework gate is no longer pending.");
+          }
+        }),
+      );
+      yield* deliverWorkerMessages(run);
+      return;
+    }
+    const running = yield* store.transitionTask(task.id, "ready", start);
     yield* Effect.gen(function* () {
-      if (task.threadId) {
-        const gate = snapshot.gates.find(
-          (candidate) =>
-            candidate.status === "pending" &&
-            candidate.decisionChoice !== null &&
-            (candidate.reworkTargetTaskIds?.includes(task.id) ??
-              deps.some(
-                (dep) => dep.taskId === candidate.taskId && dep.dependsOnTaskId === task.id,
-              )),
-        );
-        if (!gate) return yield* conflict("The worker's rework gate is no longer pending.");
-        yield* dispatchToWorker(
-          run,
-          running,
-          `DAG gate ${gate.title} requested rework: ${gate.decisionReason ?? gate.decisionChoice}`,
-          "queue",
-        );
-        return;
-      }
       const ceiling = yield* workerModes(run);
       const project = yield* projects.getById(run.projectId);
       if (Option.isNone(project)) return yield* new DagNotFound({ id: run.projectId });
@@ -376,51 +682,81 @@ const make = Effect.gen(function* () {
       if (workspaceStrategy.type === "worktree")
         yield* launch.checkWorktreeBase({ projectId: run.projectId, workspaceStrategy });
       const messageId = MessageId.make(`${threadId}:start`);
-      const result = yield* launch.launch({
-        threadId,
-        commandId: CommandId.make(`${threadId}:start`),
-        projectId: run.projectId,
-        title: task.title,
-        titleRenamed: true,
-        modelSelection,
-        runtimeMode,
-        interactionMode,
-        workspaceStrategy,
-        ...(ceiling.parent?.toolOverrides === undefined
-          ? {}
-          : { toolOverrides: ceiling.parent.toolOverrides }),
-        initialMessage: {
-          messageId,
-          attachments: [],
-          ...(run.coordinatorThreadId === null ? {} : { senderThreadId: run.coordinatorThreadId }),
-          text: `DAG runId: ${run.id}; taskId: ${task.id}.\n${task.workspaceAccess === "read" ? "Do not modify workspace files.\n" : ""}Use t3_dag action ask with taskId, to and question when blocked; then end the turn and wait for a reply. Use task_done with taskId, outcome and summary (plus artifacts if useful) when done.${task.completionPolicy === "turn_end" ? " A completed turn also settles this task." : " Explicit task_done is required."}\n\nRun objective: ${run.objective}\nUpstream results: ${yield* encodeContext(context)}\n\nTask: ${task.spec}`,
-        },
-        createdBy: "agent",
-        creationSource: "server",
-      });
-      const native = result.projection.runs.find((item) => item.userMessageId === messageId);
-      if (native) yield* store.transitionTask(task.id, "running", { activeRunId: native.id });
+      yield* reserveWriter(run, running, threadId, messageId);
+      const result = yield* launch
+        .launch({
+          threadId,
+          commandId: CommandId.make(`${threadId}:start`),
+          projectId: run.projectId,
+          title: task.title,
+          titleRenamed: true,
+          modelSelection,
+          runtimeMode,
+          interactionMode,
+          workspaceStrategy,
+          ...(ceiling.parent?.toolOverrides === undefined
+            ? {}
+            : { toolOverrides: ceiling.parent.toolOverrides }),
+          initialMessage: {
+            messageId,
+            attachments: [],
+            ...(run.coordinatorThreadId === null
+              ? {}
+              : { senderThreadId: run.coordinatorThreadId }),
+            text: `DAG runId: ${run.id}; taskId: ${task.id}.\n${task.workspaceAccess === "read" ? "Do not modify workspace files.\n" : ""}Use t3_dag action ask with taskId, to and question when blocked; then end the turn and wait for a reply. Use task_done with taskId, outcome and summary (plus artifacts if useful) when done.${task.completionPolicy === "turn_end" ? " A completed turn also settles this task." : " Explicit task_done is required."}\n\nRun objective: ${run.objective}\nUpstream results: ${yield* encodeContext(context)}\n\nTask: ${task.spec}`,
+          },
+          createdBy: "agent",
+          creationSource: "server",
+        })
+        .pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const runs = yield* nativeRuns(threadId);
+              if (runs.some((item) => item.userMessageId === messageId))
+                return { projection: { runs } };
+              if (isSharedWriter(task)) yield* store.removeWriterHold(messageId);
+              return yield* error;
+            }),
+          ),
+        );
+      const native =
+        result.projection.runs.find((item) => item.userMessageId === messageId) ??
+        (yield* nativeRuns(threadId)).find((item) => item.userMessageId === messageId);
+      if (!native) {
+        if (isSharedWriter(task)) yield* store.removeWriterHold(messageId);
+        return yield* conflict("Launch did not create a worker turn.");
+      }
+      yield* bindNative(run, running, messageId, native);
     }).pipe(Effect.catch((error) => markAttention(run, running, error.message)));
   });
 
   const scheduleProject = Effect.fn("DagService.scheduleProject")(function* (projectId: ProjectId) {
     for (const run of yield* store.listActiveRuns()) {
       if (run.projectId !== projectId) continue;
-      const snapshot = yield* store.getRunSnapshot(run.id);
-      const active = yield* store.listProjectActiveTasks(projectId);
-      const candidates =
-        run.dispatchMode === "auto"
-          ? snapshot.tasks
-          : snapshot.tasks.filter((task) => task.threadId !== null);
-      for (const task of selectDispatchableTasks(run, candidates, active))
-        yield* launchTask(snapshot, task);
+      while (true) {
+        const snapshot = yield* store.getRunSnapshot(run.id);
+        const active = yield* store.listProjectActiveTasks(projectId);
+        const candidates =
+          run.dispatchMode === "auto"
+            ? snapshot.tasks
+            : snapshot.tasks.filter((task) => task.threadId !== null || occupiesSlot(task));
+        const hold = yield* store.projectHasWriterHold(projectId);
+        const selected = selectDispatchableTasks(run, candidates, active, hold);
+        if (!selected.length) break;
+        for (const task of selected) yield* launchTask(snapshot, task);
+        yield* unlock(run.id);
+      }
       yield* settleStatus(run.id);
+      yield* deliverNotices(run);
     }
   });
 
   const advance = Effect.fn("DagService.advance")(function* (run: C.DagRun) {
+    yield* deliverWorkerMessages(run);
     yield* unlock(run.id);
     yield* settleStatus(run.id);
+    const current = yield* store.getRun(run.id);
+    if (current.status === "completed" || current.status === "failed") yield* deliverNotices(run);
     yield* scheduleProject(run.projectId);
   });
 
@@ -568,13 +904,14 @@ const make = Effect.gen(function* () {
           run,
           snapshot.tasks.filter((item) => item.id === id || occupiesSlot(item)),
           active,
+          yield* store.projectHasWriterHold(run.projectId),
         );
         if (run.status === "cancelled" || !eligible.length)
           return yield* conflict(
             "Task is not ready or its concurrency/workspace slot is occupied.",
           );
         yield* launchTask(snapshot, task);
-        yield* settleStatus(run.id);
+        yield* advance(run);
         return yield* store.getTask(id);
       }),
     );
@@ -611,13 +948,23 @@ const make = Effect.gen(function* () {
   }, Effect.uninterruptible);
 
   const interrupt = Effect.fn("DagService.interrupt")(function* (run: C.DagRun, task: C.DagTask) {
-    if (task.threadId && occupiesSlot(task))
-      yield* threads.interruptThread({
-        projectId: run.projectId,
-        threadId: task.threadId,
-        commandId: CommandId.make(`dag:cancel:${task.id}:${task.attempt}`),
-        reason: "DAG task cancelled",
-      });
+    if (!task.threadId) return;
+    const holds = yield* store.findWriterHoldsByThread(task.threadId);
+    if (!occupiesSlot(task) && !holds.length) return;
+    const result = yield* threads.interruptThread({
+      projectId: run.projectId,
+      threadId: task.threadId,
+      commandId: CommandId.make(`dag:cancel:${task.id}:${task.attempt}`),
+      reason: "DAG task cancelled",
+    });
+    if (
+      result.type === "no_active_run" &&
+      !(yield* nativeRuns(task.threadId)).some(
+        (native) => !Threads.isTerminalRunStatus(native.status),
+      )
+    ) {
+      for (const hold of holds) yield* store.removeWriterHold(hold.id);
+    }
   });
   const cancelState = Effect.fn("DagService.cancelState")(function* (task: C.DagTask) {
     yield* store.closeWaits(task.id);
@@ -659,11 +1006,12 @@ const make = Effect.gen(function* () {
             status !== "rejected" &&
             status !== "cancelled",
         );
-        for (const task of unsettled) yield* interrupt(run, task);
+        for (const task of tasks) yield* interrupt(run, task);
         yield* store.transaction(
           Effect.gen(function* () {
             for (const task of unsettled) yield* cancelState(task);
             yield* store.setRunStatus(id, "cancelled", yield* now);
+            yield* store.cancelRunOutbox(id);
           }),
         );
         yield* PubSub.publish(events, { type: "run_changed", runId: id });
@@ -678,14 +1026,8 @@ const make = Effect.gen(function* () {
     task: C.DagTask,
     input: typeof C.CompleteInput.Type,
   ) {
-    const settled = yield* store.transitionTask(task.id, "running", {
-      status: input.outcome,
-      resultSummary: input.summary,
-      artifacts: input.artifacts ?? [],
-      endedAt: yield* now,
-    });
-    if (input.outcome === "failed")
-      yield* notify(run, `DAG task ${task.key} (${task.id}) failed: ${input.summary}`);
+    if (task.threadId) yield* releaseSettledHolds(task.threadId);
+    const settled = yield* recordCompletion(run, task, input);
     yield* advance(run);
     return settled;
   });
@@ -714,7 +1056,7 @@ const make = Effect.gen(function* () {
           return yield* conflict("Only the running worker can ask for its task.");
         if (input.to === "coordinator" && !run.coordinatorThreadId)
           return yield* conflict("No coordinator is bound; ask the user instead.");
-        const question = yield* store.createQuestion({
+        const question: C.DagQuestion = {
           id: C.DagQuestionId.make(`dag_q_${yield* random.uuidV4()}`),
           runId: run.id,
           taskId: task.id,
@@ -728,7 +1070,19 @@ const make = Effect.gen(function* () {
           answeredBy: null,
           answeredAt: null,
           createdAt: yield* now,
-        });
+        };
+        yield* store.transaction(
+          Effect.gen(function* () {
+            yield* store.createQuestion(question);
+            if (input.to === "coordinator")
+              yield* queueNotice(
+                run,
+                `DAG worker ${task.key} asks: ${question.question}\nChoices: ${question.choices.join(", ")}\nUse reply or escalate_question with questionId ${question.id}.`,
+                { taskId: task.id, questionId: question.id },
+                `q_notice:${question.id}`,
+              );
+          }),
+        );
         yield* settleStatus(run.id);
         if (input.to === "user")
           yield* PubSub.publish(events, {
@@ -737,11 +1091,7 @@ const make = Effect.gen(function* () {
             questionId: question.id,
             taskId: task.id,
           });
-        else
-          yield* notify(
-            run,
-            `DAG worker ${task.key} asks: ${question.question}\nChoices: ${question.choices.join(", ")}\nUse reply or escalate_question with questionId ${question.id}.`,
-          );
+        else yield* deliverNotices(run);
         return question;
       }),
     );
@@ -779,12 +1129,6 @@ const make = Effect.gen(function* () {
         yield* assertCoordinator(run, caller);
         const target = caller === undefined ? "user" : "coordinator";
         const question = yield* store.replyQuestion(id, answer, target, yield* now);
-        const task = yield* store.getTask(question.taskId);
-        yield* dispatchToWorker(run, task, `Answer to DAG question ${id}: ${answer}`, "queue").pipe(
-          Effect.catch((error) =>
-            markAttention(run, task, `Question answered, but delivery failed: ${error.message}`),
-          ),
-        );
         yield* advance(run);
         return question;
       }),
@@ -800,7 +1144,8 @@ const make = Effect.gen(function* () {
     if (
       run.status === "cancelled" ||
       snapshot.tasks.filter(occupiesSlot).length + tasks.length > run.maxConcurrency ||
-      active.filter(isSharedWriter).length + tasks.filter(isSharedWriter).length > 1
+      (tasks.some(isSharedWriter) &&
+        (active.some(isSharedWriter) || (yield* store.projectHasWriterHold(run.projectId))))
     ) {
       return yield* conflict("Reopening would exceed task concurrency or the shared writer limit.");
     }
@@ -840,23 +1185,30 @@ const make = Effect.gen(function* () {
           return yield* conflict(
             "Only running tasks can receive messages; use reopen for a settled task.",
           );
-        const receiving = input.reopen
-          ? yield* store.transitionTask(id, task.status, reopenPatch(task, yield* now))
-          : task;
-        const delivery = dispatchToWorker(
-          run,
-          receiving,
-          input.message,
-          input.mode ?? (input.reopen ? "queue" : "auto"),
-        );
         if (input.reopen) {
-          yield* delivery.pipe(
-            Effect.catch((error) =>
-              markAttention(run, receiving, `Message delivery failed: ${error.message}`),
-            ),
+          yield* store.transaction(
+            Effect.gen(function* () {
+              const receiving = yield* store.transitionTask(
+                id,
+                task.status,
+                reopenPatch(task, yield* now),
+              );
+              yield* queueWorker(
+                receiving,
+                `reopen:${task.id}:${receiving.attempt}`,
+                input.message,
+                input.mode ?? "queue",
+              );
+            }),
           );
         } else {
-          yield* delivery;
+          const commandId = `dag:${yield* random.uuidV4()}`;
+          const messageId = MessageId.make(commandId);
+          const native = yield* dispatchToWorker(run, task, input.message, input.mode ?? "auto", {
+            commandId,
+            messageId,
+          });
+          yield* bindNative(run, task, messageId, native);
         }
         yield* advance(run);
         return yield* store.getTask(id);
@@ -928,10 +1280,12 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             yield* store.transitionTask(task.id, "running", { status: "waiting_gate" });
             yield* store.createGate(gate);
+            yield* queueGateNotice(run, gate);
           }),
         );
         yield* announceGate(run, gate);
         yield* settleStatus(id);
+        yield* deliverNotices(run);
         return gate;
       }),
     );
@@ -995,25 +1349,22 @@ const make = Effect.gen(function* () {
             }),
           );
         } else if (task.kind === "agent" && choice.action !== "reject") {
-          const running = yield* store.transaction(
+          yield* store.transaction(
             Effect.gen(function* () {
               yield* store.transitionGate(id, "open", decided);
-              return yield* store.transitionTask(task.id, "waiting_gate", {
+              const running = yield* store.transitionTask(task.id, "waiting_gate", {
                 status: "running",
                 activeRunId: null,
                 attempt: task.attempt + (choice.action === "rework" ? 1 : 0),
               });
+              yield* queueWorker(
+                running,
+                `gate:${id}`,
+                `DAG gate ${gate.title}: ${choice.label}. ${input.reason ?? ""}`,
+                "queue",
+                id,
+              );
             }),
-          );
-          yield* dispatchToWorker(
-            run,
-            running,
-            `DAG gate ${gate.title}: ${choice.label}. ${input.reason ?? ""}`,
-            "queue",
-          ).pipe(
-            Effect.catch((error) =>
-              markAttention(run, running, `Gate decision delivery failed: ${error.message}`),
-            ),
           );
         } else {
           if (choice.action === "reject") yield* interrupt(run, task);
@@ -1025,10 +1376,14 @@ const make = Effect.gen(function* () {
                 resultSummary: input.reason ?? choice.label,
                 endedAt: stamp,
               });
+              if (choice.action === "reject")
+                yield* queueNotice(
+                  run,
+                  `DAG gate ${gate.title} rejected: ${input.reason ?? choice.label}`,
+                  { taskId: task.id },
+                );
             }),
           );
-          if (choice.action === "reject")
-            yield* notify(run, `DAG gate ${gate.title} rejected: ${input.reason ?? choice.label}`);
         }
         yield* advance(run);
         return yield* store.getGate(id);
@@ -1036,55 +1391,93 @@ const make = Effect.gen(function* () {
     );
   }, Effect.uninterruptible);
 
-  const reconcile = Effect.fn("DagService.reconcile")(function* (
-    taskId: C.DagTaskId,
-    native?: OrchestrationV2Run,
-  ) {
-    yield* withTask(taskId, (run, task) =>
-      Effect.gen(function* () {
-        if (task.status !== "running" || !task.threadId) return;
-        if (native && native.id !== task.activeRunId) return;
-        const records = yield* projections.getThreadRecords(task.threadId, ["runs", "turnItems"]);
-        const settled =
-          native ??
-          (task.activeRunId === null
-            ? records.runs.at(-1)
-            : records.runs.find(({ id }) => id === task.activeRunId));
-        if (!settled) {
-          yield* markAttention(run, task, "No native worker run was found after restart.");
-        } else if (!Threads.isTerminalRunStatus(settled.status)) return;
-        else if (settled.status === "completed" && task.completionPolicy === "turn_end") {
-          const summary = records.turnItems
-            .filter((item) => item.runId === settled.id && item.type === "assistant_message")
-            .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []))
-            .join("\n")
-            .trim();
-          yield* finish(run, task, {
-            outcome: "succeeded",
-            summary: summary || "Worker turn completed.",
-          });
-          return;
-        } else {
-          yield* markAttention(
-            run,
-            task,
-            `Worker turn ${settled.status} without task_done.`,
-            settled.status === "failed" ? "failed" : "needs_attention",
-          );
-        }
-        yield* advance(run);
-      }),
-    );
+  const reconcile = Effect.fn("DagService.reconcile")(function* (run: C.DagRun, task: C.DagTask) {
+    if (task.status !== "running") return;
+    const runs = task.threadId ? yield* nativeRuns(task.threadId) : [];
+    const native =
+      task.activeRunId === null
+        ? runs.find((item) => item.userMessageId === `${task.threadId}:start`)
+        : runs.find(({ id }) => id === task.activeRunId);
+    if (!native) yield* markAttention(run, task, "No native worker run was found after restart.");
+    else if (Threads.isTerminalRunStatus(native.status)) {
+      yield* store.transaction(
+        Effect.gen(function* () {
+          yield* store.transitionTask(task.id, task.status, { activeRunId: null });
+          yield* settleNative(run, task, native);
+        }),
+      );
+    } else if (task.activeRunId === null) {
+      yield* store.transitionTask(task.id, task.status, { activeRunId: native.id });
+    }
   });
 
   const recover = Effect.fn("DagService.recover")(function* () {
-    for (const task of yield* store.listRecoverableTasks()) yield* reconcile(task.id);
-    for (const run of yield* store.listActiveRuns()) yield* inRun(run.id, advance);
+    const workerRuns = new Set(
+      (yield* store.listPendingOutbox("worker_message")).map(({ runId }) => runId),
+    );
+    for (const runId of workerRuns) yield* inRun(runId, deliverWorkerMessages);
+
+    const affected = new Set<ProjectId>();
+    const threadsByProject = new Map<ThreadId, ProjectId>();
+    for (const hold of yield* store.listWriterHolds())
+      threadsByProject.set(hold.threadId, hold.projectId);
+    for (const [threadId, projectId] of threadsByProject) {
+      yield* locks.withLock(projectId, releaseSettledHolds(threadId));
+      affected.add(projectId);
+    }
+    for (const task of yield* store.listRecoverableTasks()) {
+      yield* withTask(task.id, reconcile);
+      workerRuns.add(task.runId);
+    }
+
+    const noticeRuns = new Set(
+      (yield* store.listPendingOutbox("coordinator_notice")).map(({ runId }) => runId),
+    );
+    for (const runId of noticeRuns) yield* inRun(runId, deliverNotices);
+    for (const run of yield* store.listActiveRuns()) workerRuns.add(run.id);
+    for (const runId of workerRuns) {
+      yield* inRun(runId, (current) =>
+        Effect.gen(function* () {
+          yield* unlock(current.id);
+          yield* settleStatus(current.id);
+          const settled = yield* store.getRun(runId);
+          if (settled.status === "completed" || settled.status === "failed")
+            yield* deliverNotices(settled);
+          affected.add(current.projectId);
+        }),
+      );
+    }
+    for (const projectId of affected) yield* locks.withLock(projectId, scheduleProject(projectId));
   });
+
   const handleRun = Effect.fn("DagService.handleRun")(function* (native: OrchestrationV2Run) {
     if (!Threads.isTerminalRunStatus(native.status)) return;
     const task = yield* store.findThreadTask(native.threadId);
-    if (task) yield* reconcile(task.id, native);
+    const holds = yield* store.findWriterHoldsByThread(native.threadId);
+    const projectId = task ? (yield* store.getRun(task.runId)).projectId : holds[0]?.projectId;
+    if (!projectId) return;
+    yield* locks.withLock(
+      projectId,
+      Effect.gen(function* () {
+        const current = yield* store.findThreadTask(native.threadId);
+        const matching = (yield* store.findWriterHoldsByThread(native.threadId)).filter(
+          (hold) => hold.nativeRunId === native.id,
+        );
+        const run = current ? yield* store.getRun(current.runId) : undefined;
+        const tracked = current?.activeRunId === native.id ? current : undefined;
+        yield* store.transaction(
+          Effect.gen(function* () {
+            for (const hold of matching) yield* store.removeWriterHold(hold.id);
+            if (tracked) {
+              yield* store.transitionTask(tracked.id, tracked.status, { activeRunId: null });
+              if (tracked.status === "running" && run) yield* settleNative(run, tracked, native);
+            }
+          }),
+        );
+        if (tracked?.status === "running" && run) yield* advance(run);
+        else if (matching.length > 0) yield* scheduleProject(projectId);
+      }),
+    );
   });
 
   return {

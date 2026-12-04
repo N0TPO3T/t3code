@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import { readCaller } from "../mcp/threadAccess.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as DagService from "./DagService.ts";
 
@@ -81,6 +82,7 @@ const decodeAsk = Schema.decodeUnknownEffect(C.AskInput);
 const decodeSend = Schema.decodeUnknownEffect(C.SendInput);
 const decodeOpenGate = Schema.decodeUnknownEffect(C.OpenGateInput);
 const decodeDecide = Schema.decodeUnknownEffect(C.DecideInput);
+
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 const required = <A>(value: A | undefined, key: string) =>
@@ -90,10 +92,12 @@ const isRead = ({ action }: Input) =>
 
 const read = Effect.fn("DagMcpToolkit.read")(
   function* (input: Input) {
+    const {
+      scope: { thread },
+    } = yield* readCaller();
     const dag = yield* DagService.DagService;
     if (input.action === "run_list") return { result: yield* dag.listRuns() };
     if (input.action === "inbox") {
-      const { thread } = yield* McpInvocationContext.McpInvocationContext;
       const inbox = yield* dag.listInbox(thread ? "coordinator" : "user");
       if (!thread) return { result: inbox };
       const runs = yield* dag.listRuns();
@@ -104,12 +108,15 @@ const read = Effect.fn("DagMcpToolkit.read")(
         result: {
           questions: inbox.questions.filter(({ runId }) => owned.has(runId)),
           gates: inbox.gates.filter(({ runId }) => owned.has(runId)),
+          attention: inbox.attention.filter(({ runId }) => owned.has(runId)),
         },
       };
     }
     return { result: yield* dag.getRunSnapshot(yield* required(input.runId, "runId")) };
   },
-  Effect.mapError((error) => invalid(error.message)),
+  Effect.mapError((error) =>
+    error._tag === "OrchestratorMcpFailure" ? error : invalid(error.message),
+  ),
 );
 
 const write = Effect.fn("DagMcpToolkit.write")(
@@ -186,9 +193,5 @@ const write = Effect.fn("DagMcpToolkit.write")(
 );
 
 export const layer = McpToolAccess.toLayer(DagToolkit, {
-  t3_dag: McpToolAccess.either(
-    isRead,
-    McpToolAccess.reads(read),
-    McpToolAccess.writesWithCapability(write),
-  ),
+  t3_dag: McpToolAccess.either(isRead, McpToolAccess.reads(read), McpToolAccess.writes(write)),
 });
