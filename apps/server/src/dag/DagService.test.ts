@@ -62,9 +62,16 @@ const harness = Effect.gen(function* () {
   const messages: Threads.ThreadManagementSendInput[] = [];
   const wakes: string[] = [];
   const notices: { commandId: string; messageId: MessageId }[] = [];
+  const interrupts: {
+    runId: RunId | undefined;
+    taskStatus: DagTask["status"] | undefined;
+    runStatus: DagRunSnapshot["run"]["status"] | undefined;
+  }[] = [];
+  let queueFollowups = false;
   let noticeUnavailable = false;
   const project = { id: projectId, defaultModelSelection: modelSelection } as Project;
-  const native = new Map<ThreadId, OrchestrationV2Run>();
+  const native = new Map<ThreadId, OrchestrationV2Run[]>();
+  const runsFor = (threadId: ThreadId) => native.get(threadId) ?? [];
   const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
   shells.set(coordinatorThreadId, {
     id: coordinatorThreadId,
@@ -73,16 +80,19 @@ const harness = Effect.gen(function* () {
     runtimeMode: "approval-required",
     interactionMode: "default",
   } as OrchestrationV2ThreadShell);
-  const makeNative = (threadId: ThreadId, messageId: MessageId) => {
+  const makeNative = (threadId: ThreadId, messageId: MessageId, queued = false) => {
     const run = {
       id: RunId.make(`native:${messageId}`),
-      status: "running",
+      status: queued ? "queued" : "running",
       threadId,
       userMessageId: messageId,
     } as OrchestrationV2Run;
-    native.set(threadId, run);
+    native.set(threadId, queued ? [...runsFor(threadId), run] : [run]);
     return run;
   };
+  const store = yield* Layer.build(DagStore.layer(":memory:")).pipe(
+    Effect.map((context) => Context.get(context, DagStore.DagStore)),
+  );
   const platform = Layer.mergeAll(
     NodeCrypto.layer,
     Layer.mock(Projects.ProjectService)({ getById: () => Effect.succeedSome(project) }),
@@ -94,7 +104,7 @@ const harness = Effect.gen(function* () {
         Effect.sync(
           () =>
             ({
-              runs: [native.get(threadId)].filter((run) => run !== undefined),
+              runs: runsFor(threadId),
               turnItems: [],
             }) as unknown as OrchestrationV2ThreadProjection,
         ),
@@ -144,18 +154,51 @@ const harness = Effect.gen(function* () {
         Effect.sync(() => {
           messages.push(input);
           return {
-            run: makeNative(input.threadId, input.messageId),
+            run: makeNative(
+              input.threadId,
+              input.messageId,
+              queueFollowups && input.mode === "queue",
+            ),
           } as Threads.ThreadManagementSendResult;
         }),
-      interruptThread: () => Effect.succeed({ type: "no_active_run" }),
+      interruptThread: Effect.fn("DagTest.interrupt")(function* (input) {
+        const task = yield* store.findThreadTask(input.threadId);
+        const run = task && (yield* store.getRun(task.runId));
+        interrupts.push({ runId: input.runId, taskStatus: task?.status, runStatus: run?.status });
+        const runs = runsFor(input.threadId);
+        const target = input.runId
+          ? runs.find((native) => native.id === input.runId)
+          : runs.find((native) => native.status === "running");
+        if (!target || Threads.isTerminalRunStatus(target.status))
+          return { type: "no_active_run" } as const;
+        native.set(
+          input.threadId,
+          runs.map((native) => {
+            if (native.id === target.id)
+              return {
+                ...native,
+                status: native.status === "queued" ? "cancelled" : "interrupted",
+              };
+            if (target.status === "running" && native.status === "queued")
+              return { ...native, status: "running" };
+            return native;
+          }),
+        );
+        return {
+          type: "interrupt_requested",
+          run: target,
+          dispatch: { sequence: 0, storedEvents: [] },
+        } as const;
+      }, Effect.orDie),
     }),
-    DagStore.layer(":memory:"),
+    Layer.succeed(DagStore.DagStore, store),
   );
   const service = yield* Layer.build(DagService.layer.pipe(Layer.provideMerge(platform)));
   const dag = Context.get(service, DagService.DagService);
   const settle = (task: DagTask, status: OrchestrationV2Run["status"]) => {
-    const run = { ...native.get(task.threadId!)!, status };
-    native.set(run.threadId, run);
+    const runs = runsFor(task.threadId!);
+    const run = { ...runs.at(-1)!, status };
+    native.set(run.threadId, [...runs.slice(0, -1), run]);
     return run;
   };
   const complete = (task: DagTask) =>
@@ -172,7 +215,12 @@ const harness = Effect.gen(function* () {
   return {
     dag,
     service,
-    store: Context.get(service, DagStore.DagStore),
+    store,
+    interrupts,
+    runsFor,
+    queueFollowups: () => {
+      queueFollowups = true;
+    },
     launches,
     messages,
     wakes,
@@ -652,6 +700,121 @@ it.effect("reopen, cancel task, and cancel run clear durable attention", () =>
     ]);
     yield* h.dag.cancelRun(flow.run.id);
     expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+  }),
+);
+
+it.effect.each(["task", "run", "gate", "recovery", "terminal event"] as const)(
+  "%s cancellation removes queued turns before they can run",
+  (method) =>
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const flow = yield* h.dag.createRun({ ...base, tasks: [agent("writer")] });
+      const worker = flow.tasks[0]!;
+      h.queueFollowups();
+      yield* h.dag.sendToTask(worker.id, { message: "A queued follow-up", mode: "queue" });
+      const [active, queued] = h.runsFor(worker.threadId!);
+      expect([active?.status, queued?.status]).toEqual(["running", "queued"]);
+
+      if (method === "task") {
+        yield* h.dag.cancelTask(worker.id);
+      } else if (method === "run") {
+        yield* h.dag.cancelRun(flow.run.id);
+      } else if (method === "gate") {
+        const gate = yield* h.dag.openGate(flow.run.id, {
+          taskId: worker.id,
+          title: "Review",
+          prompt: "Proceed?",
+        });
+        yield* h.dag.decideGate(gate.id, { choice: "reject" });
+      } else {
+        yield* h.store.transitionTask(worker.id, "running", { status: "cancelled" });
+        if (method === "recovery") yield* h.dag.recover();
+        else
+          yield* h.dag.handleRun({
+            ...active!,
+            id: RunId.make("earlier-turn"),
+            status: "interrupted",
+          });
+      }
+
+      expect(h.interrupts).toMatchObject([
+        { runId: queued!.id, taskStatus: method === "gate" ? "rejected" : "cancelled" },
+        { runId: active!.id, taskStatus: method === "gate" ? "rejected" : "cancelled" },
+      ]);
+      if (method === "run")
+        expect(h.interrupts.every(({ runStatus }) => runStatus === "cancelled")).toBe(true);
+      expect(h.runsFor(worker.threadId!).map(({ status }) => status)).toEqual([
+        "interrupted",
+        "cancelled",
+      ]);
+      expect(yield* h.store.findWriterHoldsByThread(worker.threadId!)).toEqual([]);
+    }),
+);
+
+it.effect.each(["retry", "reopen"] as const)(
+  "%s retires a failed task-attention notice before coordinator recovery",
+  (resolution) =>
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+      const worker = flow.tasks[0]!;
+      h.failNotices(true);
+      yield* h.dag.handleRun(h.settle(worker, "completed"));
+      expect((yield* h.dag.listInbox("user")).attention.map(({ kind }) => kind)).toEqual([
+        "task_attention",
+        "delivery_failure",
+      ]);
+      const resumed =
+        resolution === "retry"
+          ? yield* h.dag.retryTask(worker.id)
+          : yield* h.dag.sendToTask(worker.id, { message: "Resume", reopen: true });
+      expect(resumed).toMatchObject({ status: "running", attempt: 1 });
+      expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+      yield* h.done(resumed);
+      expect((yield* h.snapshot(flow)).run.status).toBe("completed");
+      h.failNotices(false);
+      const attemptsBefore = h.notices.length;
+      yield* h.dag.recover();
+      expect(h.notices.slice(attemptsBefore)).toHaveLength(1);
+      expect(h.wakes).toEqual([expect.stringContaining("completed: 1/1 tasks succeeded")]);
+      expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+    }),
+);
+
+it.effect("recovery drops old task attempts and ready notices with no actionable work", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const flow = yield* h.dag.createRun({ ...base, tasks: [agent("worker")] });
+    const worker = flow.tasks[0]!;
+    yield* h.store.transitionTask(worker.id, "running", { attempt: 1 });
+    yield* h.done(worker);
+    h.wakes.length = 0;
+    const { id: runId, createdAt } = flow.run;
+    for (const [key, taskId] of [
+      [`task_attention:${worker.id}:0`, worker.id],
+      [`task_failed:${worker.id}:1`, worker.id],
+      [`ready_notice:${runId}:fixture`, null],
+    ] as const) {
+      const entry = yield* h.store.putOutbox(
+        DagStore.makeOutbox(key, {
+          kind: "coordinator_notice",
+          runId,
+          taskId,
+          questionId: null,
+          gateId: null,
+          targetThreadId: coordinatorThreadId,
+          text: "Obsolete instruction",
+          sendMode: "queue_after_active",
+          createdAt,
+        }),
+      );
+      yield* h.store.updateOutbox(entry.id, "pending", createdAt, "Earlier dispatch failed.");
+    }
+    expect((yield* h.dag.listInbox("user")).attention).toHaveLength(3);
+    yield* h.dag.recover();
+    expect(yield* h.store.listPendingOutbox("coordinator_notice", runId)).toEqual([]);
+    expect((yield* h.dag.listInbox("user")).attention).toEqual([]);
+    expect(h.wakes).toEqual([]);
   }),
 );
 

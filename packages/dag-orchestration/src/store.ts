@@ -369,6 +369,12 @@ const make = Effect.gen(function* () {
   const cancelRunOutbox = Effect.fn("DagStore.cancelRunOutbox")(function* (runId: C.DagRunId) {
     yield* sql`UPDATE dag_outbox SET status = 'cancelled' WHERE run_id = ${runId} AND status = 'pending'`;
   });
+  const cancelTaskNotices = Effect.fn("DagStore.cancelTaskNotices")(function* (
+    taskId: C.DagTaskId,
+  ) {
+    yield* sql`UPDATE dag_outbox SET status = 'cancelled'
+      WHERE task_id = ${taskId} AND kind = 'coordinator_notice' AND status = 'pending'`;
+  });
   const cancelQuestionNotice = Effect.fn("DagStore.cancelQuestionNotice")(function* (
     id: C.DagQuestionId,
   ) {
@@ -483,6 +489,13 @@ const make = Effect.gen(function* () {
       taskRow,
     );
   });
+  const listCancelledTasksWithThreads = Effect.fn("DagStore.listCancelledTasksWithThreads")(
+    function* () {
+      return (yield* sql`SELECT t.* FROM dag_tasks t JOIN dag_runs r ON r.id = t.run_id
+        WHERE t.thread_id IS NOT NULL AND (t.status IN ('cancelled', 'rejected') OR r.status = 'cancelled')
+        ORDER BY t.rowid`).map(taskRow);
+    },
+  );
   const findThreadTask = Effect.fn("DagStore.findThreadTask")(function* (threadId: string) {
     const [row] = yield* sql`SELECT * FROM dag_tasks WHERE thread_id = ${threadId}`;
     return row ? taskRow(row) : undefined;
@@ -546,12 +559,14 @@ const make = Effect.gen(function* () {
     listRuns,
     listActiveRuns,
     listRecoverableTasks,
+    listCancelledTasksWithThreads,
     findThreadTask,
     listProjectActiveTasks,
     putOutbox,
     updateOutbox,
     listPendingOutbox,
     cancelRunOutbox,
+    cancelTaskNotices,
     putWriterHold,
     removeWriterHold,
     listWriterHolds,
