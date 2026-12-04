@@ -18,6 +18,7 @@ import {
 import * as Predicate from "effect/Predicate";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
 import { cursorClient } from "@t3tools/provider-cursor/client";
+import { dshClient } from "@t3tools/provider-dsh/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { ompClient } from "@t3tools/provider-omp/client";
@@ -38,6 +39,7 @@ const providerSecretFields = new Map([
   ["antigravity", secretSettingsFields(AntigravitySettings)],
   ...[
     cursorClient,
+    dshClient,
     kiroClient,
     museClient,
     ompClient,
@@ -100,9 +102,12 @@ export function mapSettingsSecrets(
     return next;
   };
 
-  return mapSecretFieldGroups(settings, mapFields, (instanceId, environment) =>
+  return mapSecretFieldGroups(settings, mapFields, (instanceId, environment, driver) =>
     environment.map((variable) => {
       const { valueRedacted: _omit, ...rest } = variable;
+      const sensitive =
+        variable.sensitive ||
+        (driver === dshClient.driverKind && variable.name.toUpperCase() === "DEEPSEEK_API_KEY");
       // A secret reference is not itself secret; storage sees the value cleared.
       const reference = typeof variable.value === "string" ? undefined : variable.value;
       const result = map({
@@ -110,13 +115,14 @@ export function mapSettingsSecrets(
         kind: "environment",
         value: typeof variable.value === "string" ? variable.value : "",
         redacted: reference === undefined && variable.valueRedacted === true,
-        sensitive: variable.sensitive,
+        sensitive,
         providerInstanceId: instanceId,
         environmentVariable: variable.name,
       });
-      if (reference !== undefined) return { ...rest, value: reference };
+      if (reference !== undefined) return { ...rest, sensitive, value: reference };
       return {
         ...rest,
+        sensitive,
         value: result.value,
         ...(result.redacted ? { valueRedacted: true } : {}),
       };
@@ -159,10 +165,11 @@ export function mapSettingsSecretValues(
 function mapSecretFieldGroups(
   settings: ServerSettings,
   mapFields: SecretFieldsMapper,
-  mapEnvironment: (instanceId: string, environment: ProviderEnvironment) => ProviderEnvironment = (
-    _instanceId,
-    environment,
-  ) => environment,
+  mapEnvironment: (
+    instanceId: string,
+    environment: ProviderEnvironment,
+    driver: ProviderInstanceConfig["driver"],
+  ) => ProviderEnvironment = (_instanceId, environment) => environment,
 ): ServerSettings {
   const providerInstances = Object.fromEntries(
     Object.entries(settings.providerInstances).map(([instanceId, instance]) => {
@@ -183,7 +190,7 @@ function mapSecretFieldGroups(
               }
             : {}),
           ...(instance.environment
-            ? { environment: mapEnvironment(instanceId, instance.environment) }
+            ? { environment: mapEnvironment(instanceId, instance.environment, instance.driver) }
             : {}),
         },
       ];

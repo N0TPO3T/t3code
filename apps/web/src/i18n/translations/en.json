@@ -22184,5 +22184,11 @@
   "8a7fde7c3ead39fc": "Review guide ready",
   "6d7f7e9d1c304fbf": "Review guide failed",
   "3c0251c48f1b09b1": "Open guide",
-  "f105ebba00bd4f07": "Could not start a review guide"
+  "f105ebba00bd4f07": "Could not start a review guide",
+  "936b9d803d110d71": "ACP profile",
+  "1bd3887f21beafce": "DSH_HOME path",
+  "9f10518e33442658": "Custom DSH binary path. When omitted, T3 checks PATH and common user bin directories.",
+  "990ea6076c2c7509": "DSH profile passed to --profile. It must start an ACP agent over stdio.",
+  "1d528e736505c734": "Overrides the DSH home for this instance. Defaults to ~/.dsh when DSH_HOME is not set.",
+  "784f9ecd847b8a1c": "Extra CLI flags passed to DSH (for example --patch ./custom.yml)."
 }

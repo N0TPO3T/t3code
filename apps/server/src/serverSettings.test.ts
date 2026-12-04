@@ -1589,6 +1589,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                 { name: "BASE_URL", value: "https://example.test", sensitive: false },
               ],
             },
+            [ProviderInstanceId.make("dsh_work")]: {
+              driver: ProviderDriverKind.make("dsh"),
+              environment: [{ name: "DEEPSEEK_API_KEY", value: "dsh-secret", sensitive: false }],
+            },
           },
           sourceControlHosts: {
             github: { tokens: { "github.com": "github-secret" } },
@@ -1618,6 +1622,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const values = [
           "config-secret",
           "env-secret",
+          "dsh-secret",
           "github-secret",
           "bitbucket-secret",
           "gitcafe-secret",

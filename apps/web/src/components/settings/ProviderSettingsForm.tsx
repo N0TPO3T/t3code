@@ -107,6 +107,24 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["CODEX_HOME path", msg("CODEX_HOME path")],
   ["Shadow home path", msg("Shadow home path")],
   ["Launch arguments", msg("Launch arguments")],
+  ["ACP profile", msg("ACP profile")],
+  ["DSH_HOME path", msg("DSH_HOME path")],
+  [
+    "Custom DSH binary path. When omitted, T3 checks PATH and common user bin directories.",
+    msg("Custom DSH binary path. When omitted, T3 checks PATH and common user bin directories."),
+  ],
+  [
+    "DSH profile passed to --profile. It must start an ACP agent over stdio.",
+    msg("DSH profile passed to --profile. It must start an ACP agent over stdio."),
+  ],
+  [
+    "Overrides the DSH home for this instance. Defaults to ~/.dsh when DSH_HOME is not set.",
+    msg("Overrides the DSH home for this instance. Defaults to ~/.dsh when DSH_HOME is not set."),
+  ],
+  [
+    "Extra CLI flags passed to DSH (for example --patch ./custom.yml).",
+    msg("Extra CLI flags passed to DSH (for example --patch ./custom.yml)."),
+  ],
   ["CLAUDE_CONFIG_DIR path", msg("CLAUDE_CONFIG_DIR path")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
