@@ -11,6 +11,7 @@ export function AddDagTasksDialog({
   disabled,
   error,
   mutate,
+  isCurrent,
   onClose,
 }: {
   readonly environmentId: EnvironmentId;
@@ -18,6 +19,7 @@ export function AddDagTasksDialog({
   readonly disabled: boolean;
   readonly error: Error | null;
   readonly mutate: DagMutation;
+  readonly isCurrent: () => boolean;
   readonly onClose: () => void;
 }) {
   return (
@@ -29,9 +31,9 @@ export function AddDagTasksDialog({
       form={{
         mode: "add",
         snapshot,
-        onSubmit: async (tasks) => {
+        onSubmit: async (tasks, isMounted) => {
           const result = await mutate((prepared) => addTasks(prepared, snapshot.run.id, { tasks }));
-          if (result) onClose();
+          if (result && isMounted() && isCurrent()) onClose();
         },
       }}
     />

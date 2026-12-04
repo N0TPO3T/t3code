@@ -151,10 +151,33 @@ const initial: C.DagRunSnapshot = {
   })),
 };
 
-function installDagApi(readOnly = false) {
+const otherRun: C.DagRun = {
+  ...run,
+  id: C.DagRunId.make("other-run"),
+  title: "Independent pipeline",
+  status: "active",
+};
+const GATE_CONFLICT = "Gate has no eligible upstream rework targets.";
+
+interface DagApiOptions {
+  readonly readOnly?: boolean;
+  readonly gateConflict?: boolean;
+  readonly includeOtherRun?: boolean;
+  readonly beforeMutation?: (path: string) => Promise<void> | undefined;
+}
+
+function installDagApi({
+  readOnly,
+  gateConflict,
+  includeOtherRun,
+  beforeMutation,
+}: DagApiOptions = {}) {
   const previousFetch = globalThis.fetch;
   const mutations: { path: string; body: unknown }[] = [];
   const snapshots = new Map<C.DagRunId, C.DagRunSnapshot>([[runId, initial]]);
+  if (includeOtherRun) {
+    snapshots.set(otherRun.id, { run: otherRun, tasks: [], deps: [], questions: [], gates: [] });
+  }
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
   let subscriptionCount = 0;
   const emit = (id: C.DagRunId) => {
@@ -237,6 +260,7 @@ function installDagApi(readOnly = false) {
     const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     mutations.push({ path, body });
     if (readOnly) return Response.json({ error: "Scope required" }, { status: 403 });
+    await beforeMutation?.(path);
     const current = snapshots.get(runId)!;
     if (resource === "questions" && id === question.id && action === "reply") {
       const answer = (body as typeof C.ReplyInput.Type).answer;
@@ -271,6 +295,9 @@ function installDagApi(readOnly = false) {
     }
     if (resource === "gates" && id === gate.id && action === "decide") {
       const { choice, reason } = body as typeof C.DecideInput.Type;
+      if (gateConflict && choice === "rework") {
+        return Response.json({ error: GATE_CONFLICT }, { status: 409 });
+      }
       const updated: C.DagGate = {
         ...gate,
         status: choice === "approve" ? "decided" : "pending",
@@ -471,9 +498,99 @@ it("blocks cycles before creating a run and submits dependencies on existing tas
   });
 });
 
+it("keeps later navigation and dialogs when dismissed mutations succeed", async () => {
+  const created = Promise.withResolvers<void>();
+  const added = Promise.withResolvers<void>();
+  const createPath = "/api/dag/runs";
+  const addPath = `/api/dag/runs/${otherRun.id}/tasks`;
+  using _environment = installFakeEnvironment([worker]);
+  using server = installDagApi({
+    includeOtherRun: true,
+    beforeMutation: (path) =>
+      path === createPath ? created.promise : path === addPath ? added.promise : undefined,
+  });
+  await using screen = await mountDag();
+  await screen.getByRole("button", { name: /^Release pipeline/ }).click();
+  await screen.getByRole("button", { name: "New DAG", exact: true }).click();
+  const create = page.getByRole("dialog", { name: "New DAG" });
+  await create.getByRole("textbox", { name: "Run title" }).fill("Delayed creation");
+  await create
+    .getByRole("textbox", { name: "Objective" })
+    .fill("Persist without changing the view");
+  await create.getByRole("textbox", { name: "Task key" }).fill("prepare");
+  await create.getByRole("textbox", { name: "Task title" }).fill("Prepare");
+  await create.getByRole("textbox", { name: "Task specification" }).fill("Prepare inputs");
+  await create.getByRole("button", { name: "Create run" }).click();
+  await expect.poll(() => server.mutations[0]?.path).toBe(createPath);
+  await create.getByRole("button", { name: "Cancel", exact: true }).click();
+  await screen.getByRole("button", { name: /^Independent pipeline/ }).click();
+  const selectedRun = screen.getByRole("heading", { name: otherRun.title });
+  await expect.element(selectedRun).toBeVisible();
+
+  created.resolve();
+  await expect.element(screen.getByRole("button", { name: /^Delayed creation/ })).toBeVisible();
+  await expect.element(selectedRun).toBeVisible();
+  await expect
+    .element(screen.getByRole("heading", { name: "Delayed creation" }))
+    .not.toBeInTheDocument();
+
+  await screen.getByRole("button", { name: "Add task", exact: true }).click();
+  const add = page.getByRole("dialog", { name: "Add DAG tasks" });
+  await add.getByRole("textbox", { name: "Task key" }).fill("persist");
+  await add.getByRole("textbox", { name: "Task title" }).fill("Persist task");
+  await add.getByRole("textbox", { name: "Task specification" }).fill("Keep the task");
+  await add.getByRole("button", { name: "Add tasks", exact: true }).click();
+  await expect.poll(() => server.mutations[1]?.path).toBe(addPath);
+  await add.getByRole("button", { name: "Cancel", exact: true }).click();
+  await screen.getByRole("button", { name: "New DAG", exact: true }).click();
+  const newerSubmit = create.getByRole("button", { name: "Create run" });
+  await expect.element(newerSubmit).toBeDisabled();
+
+  added.resolve();
+  await expect.element(newerSubmit).toBeEnabled();
+  await create.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(screen.getByRole("button", { name: "Persist task persist" })).toBeVisible();
+  await expect.element(selectedRun).toBeVisible();
+});
+
+it("keeps gate conflicts out of new dialogs, the inspector, and other runs", async () => {
+  using _environment = installFakeEnvironment([worker]);
+  using server = installDagApi({ gateConflict: true, includeOtherRun: true });
+  server.reopenGate();
+  await using screen = await mountDag();
+  await screen.getByRole("button", { name: /^Release pipeline/ }).click();
+  const tray = screen.getByRole("region", { name: "Run actions that need you" });
+  await tray.getByRole("button", { name: "Request rework" }).click();
+  await tray.getByRole("textbox", { name: "Reason for this decision" }).fill("Try again");
+  await tray.getByRole("button", { name: "Submit decision" }).click();
+  const details = screen.getByRole("region", { name: "DAG run details" });
+  const conflict = details.getByRole("alert").and(details.getByText(GATE_CONFLICT));
+  await expect.element(conflict).toBeVisible();
+
+  for (const [button, title] of [
+    ["New DAG", "New DAG"],
+    ["Add task", "Add DAG tasks"],
+  ] as const) {
+    await screen.getByRole("button", { name: button, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect.element(dialog.getByRole("heading", { name: title })).toBeVisible();
+    await expect.element(dialog.getByRole("alert")).not.toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  }
+  await screen.getByRole("button", { name: "Review G1" }).click();
+  const drawer = screen.getByRole("complementary", { name: "Task inspector" });
+  await expect.element(drawer.getByText("Specification for Review")).toBeVisible();
+  await expect.element(drawer.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(conflict).toBeVisible();
+
+  await screen.getByRole("button", { name: /^Independent pipeline/ }).click();
+  await expect.element(screen.getByRole("heading", { name: otherRun.title })).toBeVisible();
+  await expect.element(details.getByRole("alert")).not.toBeInTheDocument();
+});
+
 it("keeps run, inbox, and thread inspection available to a read-only session", async () => {
   using _environment = installFakeEnvironment([worker]);
-  using server = installDagApi(true);
+  using server = installDagApi({ readOnly: true });
   await using screen = await mountDag();
   // The app intentionally keeps successful grants warm between views. Revalidate this
   // fixture's changed server session instead of inheriting the previous test's grants.

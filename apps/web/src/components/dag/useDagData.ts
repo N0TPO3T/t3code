@@ -19,6 +19,8 @@ export type DagMutation = <A>(
   action: (prepared: PreparedConnection) => Promise<A>,
 ) => Promise<A | undefined>;
 
+type MutationScope = `run:${DagRunId}` | `drawer:${string}` | `dialog:${number}`;
+
 interface LiveInbox {
   readonly inbox: DagInboxSnapshot | null;
   readonly error: Error | null;
@@ -178,29 +180,32 @@ export function useDagWorkspace(
   );
   const [mutation, setMutation] = useState<{
     readonly prepared: PreparedConnection;
+    readonly scope: MutationScope;
     readonly pending: boolean;
     readonly error: Error | null;
   } | null>(null);
   const activeMutation = mutation?.prepared === prepared ? mutation : null;
-  const mutate: DagMutation = async (action) => {
-    if (
-      prepared === null ||
-      activeMutation?.pending ||
-      !readEnvironmentScope(prepared.environmentId, AuthOrchestrationOperateScope)
-    )
-      return undefined;
-    setMutation({ prepared, pending: true, error: null });
-    try {
-      const value = await action(prepared);
-      setMutation({ prepared, pending: false, error: null });
-      live.refresh();
-      return value;
-    } catch (error) {
-      setMutation({ prepared, pending: false, error: asError(error) });
-      live.refresh();
-      return undefined;
-    }
-  };
+  const mutateIn =
+    (scope: MutationScope): DagMutation =>
+    async (action) => {
+      if (
+        prepared === null ||
+        activeMutation?.pending ||
+        !readEnvironmentScope(prepared.environmentId, AuthOrchestrationOperateScope)
+      )
+        return undefined;
+      setMutation({ prepared, scope, pending: true, error: null });
+      try {
+        const value = await action(prepared);
+        setMutation({ prepared, scope, pending: false, error: null });
+        live.refresh();
+        return value;
+      } catch (error) {
+        setMutation({ prepared, scope, pending: false, error: asError(error) });
+        live.refresh();
+        return undefined;
+      }
+    };
   return {
     canOperate,
     runs,
@@ -209,8 +214,9 @@ export function useDagWorkspace(
     loadingRuns: prepared === null || runList === null,
     loadingSnapshot: selectedRunId !== undefined && snapshot === null,
     readError: runList?.error ?? snapshot?.error ?? live.error,
-    mutationError: activeMutation?.error ?? null,
+    errorFor: (scope: MutationScope) =>
+      activeMutation?.scope === scope ? activeMutation.error : null,
     mutating: activeMutation?.pending ?? false,
-    mutate,
+    mutateIn,
   };
 }

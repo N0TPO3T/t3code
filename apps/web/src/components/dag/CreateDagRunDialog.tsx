@@ -10,6 +10,7 @@ export function CreateDagRunDialog({
   disabled,
   error,
   mutate,
+  isCurrent,
   onCreated,
   onClose,
 }: {
@@ -17,6 +18,7 @@ export function CreateDagRunDialog({
   readonly disabled: boolean;
   readonly error: Error | null;
   readonly mutate: DagMutation;
+  readonly isCurrent: () => boolean;
   readonly onCreated: (id: DagRunId) => void;
   readonly onClose: () => void;
 }) {
@@ -28,9 +30,9 @@ export function CreateDagRunDialog({
       onClose={onClose}
       form={{
         mode: "create",
-        onSubmit: async (input) => {
+        onSubmit: async (input, isMounted) => {
           const result = await mutate((prepared) => createRun(prepared, input));
-          if (result) onCreated(result.run.id);
+          if (result && isMounted() && isCurrent()) onCreated(result.run.id);
         },
       }}
     />

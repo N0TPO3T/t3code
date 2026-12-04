@@ -3,7 +3,7 @@ import { DagRunId, type DagRun, type DagTaskId } from "@t3tools/dag-orchestratio
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { T, Var, useGT, useMessages } from "gt-react";
 import { PlusIcon } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { isElectron } from "~/env";
 import { cancelRun } from "~/lib/dagClient";
@@ -36,6 +36,8 @@ export interface DagSearch {
 }
 
 const isLiveRun = (run: DagRun) => run.status === "active" || run.status === "waiting_human";
+
+type DialogTarget = { readonly mode: "create" } | { readonly mode: "add"; readonly run: DagRunId };
 
 export function DagPage() {
   const gt = useGT();
@@ -116,10 +118,29 @@ function DagWorkspace({
   const runId = search.run === undefined ? undefined : DagRunId.make(search.run);
   const readDenied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationReadScope);
   const workspace = useDagWorkspace(environmentId, runId);
-  const { selectedSnapshot: snapshot, canOperate, mutate, mutationError } = workspace;
-  const [dialog, setDialog] = useState<
-    { readonly mode: "create" } | { readonly mode: "add"; readonly run: DagRunId } | null
-  >(null);
+  const { selectedSnapshot: snapshot, canOperate, mutateIn, errorFor } = workspace;
+  const [dialog, setDialog] = useState<(DialogTarget & { readonly id: number }) | null>(null);
+  const nextDialogId = useRef(0);
+  const activeDialogId = useRef<number | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retire pending dialog callbacks before a departing workspace can navigate
+  useLayoutEffect(
+    () => () => {
+      activeDialogId.current = null;
+    },
+    [],
+  );
+  const openDialog = (target: DialogTarget) => {
+    const id = ++nextDialogId.current;
+    activeDialogId.current = id;
+    setDialog({ ...target, id });
+  };
+  const isDialogCurrent = (id: number) => activeDialogId.current === id;
+  const closeDialog = (id: number) => {
+    if (!isDialogCurrent(id)) return false;
+    activeDialogId.current = null;
+    setDialog(null);
+    return true;
+  };
   const [focused, setFocused] = useState<{ readonly run: DagRunId; readonly key: string } | null>(
     null,
   );
@@ -141,6 +162,7 @@ function DagWorkspace({
   );
   const task = snapshot?.tasks.find(({ id }) => id === search.task);
   const disabled = !canOperate || workspace.mutating;
+  const runError = runId === undefined ? null : errorFor(`run:${runId}`);
 
   if (readDenied)
     return (
@@ -158,8 +180,8 @@ function DagWorkspace({
           <Button
             size="sm"
             className="w-full"
-            disabled={disabled}
-            onClick={() => setDialog({ mode: "create" })}
+            disabled={!canOperate}
+            onClick={() => openDialog({ mode: "create" })}
           >
             <PlusIcon />
             <T>New DAG</T>
@@ -268,9 +290,9 @@ function DagWorkspace({
             {workspace.readError.message}
           </p>
         )}
-        {mutationError && !dialog && !task && (
+        {runError && (
           <p role="alert" className="text-sm text-destructive-foreground">
-            {mutationError.message}
+            {runError.message}
           </p>
         )}
         {snapshot === null ? (
@@ -308,8 +330,8 @@ function DagWorkspace({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={disabled}
-                    onClick={() => setDialog({ mode: "add", run: snapshot.run.id })}
+                    disabled={!canOperate}
+                    onClick={() => openDialog({ mode: "add", run: snapshot.run.id })}
                   >
                     <PlusIcon />
                     <T>Add task</T>
@@ -318,7 +340,11 @@ function DagWorkspace({
                     size="sm"
                     variant="ghost"
                     disabled={disabled}
-                    onClick={() => void mutate((prepared) => cancelRun(prepared, snapshot.run.id))}
+                    onClick={() =>
+                      void mutateIn(`run:${snapshot.run.id}`)((prepared) =>
+                        cancelRun(prepared, snapshot.run.id),
+                      )
+                    }
                   >
                     <T>Cancel run</T>
                   </Button>
@@ -332,14 +358,14 @@ function DagWorkspace({
               focus={focused?.run === runId ? (focused?.key ?? null) : null}
               onInspect={inspect}
               disabled={disabled}
-              mutate={mutate}
+              mutate={mutateIn(`run:${snapshot.run.id}`)}
             />
             <DagGraphView
               snapshot={snapshot}
               selected={task?.id ?? null}
               onSelect={inspect}
               disabled={disabled}
-              mutate={mutate}
+              mutate={mutateIn(`run:${snapshot.run.id}`)}
             />
           </>
         )}
@@ -352,31 +378,38 @@ function DagWorkspace({
           environmentId={environmentId}
           onClose={() => change({ ...search, task: undefined })}
           disabled={disabled}
-          error={mutationError}
-          mutate={mutate}
+          error={errorFor(`drawer:${task.id}`)}
+          mutate={mutateIn(`drawer:${task.id}`)}
         />
       )}
       {dialog?.mode === "create" && (
         <CreateDagRunDialog
+          key={dialog.id}
           environmentId={environmentId}
           disabled={disabled}
-          error={mutationError}
-          mutate={mutate}
-          onClose={() => setDialog(null)}
+          error={errorFor(`dialog:${dialog.id}`)}
+          mutate={mutateIn(`dialog:${dialog.id}`)}
+          isCurrent={() => isDialogCurrent(dialog.id)}
+          onClose={() => {
+            closeDialog(dialog.id);
+          }}
           onCreated={(id) => {
-            setDialog(null);
-            select(id);
+            if (closeDialog(dialog.id)) select(id);
           }}
         />
       )}
       {dialog?.mode === "add" && snapshot?.run.id === dialog.run && (
         <AddDagTasksDialog
+          key={dialog.id}
           environmentId={environmentId}
           disabled={disabled || !isLiveRun(snapshot.run)}
           snapshot={snapshot}
-          error={mutationError}
-          mutate={mutate}
-          onClose={() => setDialog(null)}
+          error={errorFor(`dialog:${dialog.id}`)}
+          mutate={mutateIn(`dialog:${dialog.id}`)}
+          isCurrent={() => isDialogCurrent(dialog.id)}
+          onClose={() => {
+            closeDialog(dialog.id);
+          }}
         />
       )}
     </div>

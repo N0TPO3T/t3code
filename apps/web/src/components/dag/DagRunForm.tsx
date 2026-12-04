@@ -10,7 +10,7 @@ import {
 import { validateDagEdges } from "@t3tools/dag-orchestration/graph";
 import { T, Var, useGT } from "gt-react";
 import { PlusIcon } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 
 import { useProjects, useThreadShells } from "~/state/entities";
 import { useEnvironmentProviders } from "~/state/environments";
@@ -281,11 +281,14 @@ function TaskFields({
 }
 
 type FormMode =
-  | { readonly mode: "create"; readonly onSubmit: (input: CreateRunInput) => Promise<void> }
+  | {
+      readonly mode: "create";
+      readonly onSubmit: (input: CreateRunInput, isMounted: () => boolean) => Promise<void>;
+    }
   | {
       readonly mode: "add";
       readonly snapshot: DagRunSnapshot;
-      readonly onSubmit: (tasks: readonly TaskInput[]) => Promise<void>;
+      readonly onSubmit: (tasks: readonly TaskInput[], isMounted: () => boolean) => Promise<void>;
     };
 
 export function DagRunForm({
@@ -303,6 +306,14 @@ export function DagRunForm({
 }) {
   const gt = useGT();
   const formId = useId();
+  const mounted = useRef(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidate async completions when the form leaves the DOM
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const projects = useProjects().filter(
     (project) =>
       project.environmentId === environmentId && !project.isScratch && !project.archivedAt,
@@ -401,19 +412,23 @@ export function DagRunForm({
                   ...(model === undefined ? {} : { model }),
                 };
               });
-              if (form.mode === "add") await form.onSubmit(tasks);
+              const isMounted = () => mounted.current;
+              if (form.mode === "add") await form.onSubmit(tasks, isMounted);
               else if (project)
-                await form.onSubmit({
-                  projectId: project.id,
-                  title: title.trim(),
-                  objective: objective.trim(),
-                  dispatchMode,
-                  maxConcurrency: max,
-                  tasks,
-                  ...(dispatchMode === "coordinator" && coordinator
-                    ? { coordinatorThreadId: coordinator.id }
-                    : {}),
-                });
+                await form.onSubmit(
+                  {
+                    projectId: project.id,
+                    title: title.trim(),
+                    objective: objective.trim(),
+                    dispatchMode,
+                    maxConcurrency: max,
+                    tasks,
+                    ...(dispatchMode === "coordinator" && coordinator
+                      ? { coordinatorThreadId: coordinator.id }
+                      : {}),
+                  },
+                  isMounted,
+                );
             }}
           >
             <fieldset className="min-w-0 space-y-3" disabled={disabled}>
