@@ -8,16 +8,22 @@ OMP instances inherit operational host variables such as `PATH`, `HOME`, and `PI
 
 `packages/provider-omp/` owns OMP settings, binary discovery, passive probes, ACP adaptation, and protocol tests. Shared ACP, Pi, ACP Registry, and orchestration code stay upstream.
 
-Outside the provider package, the fork modifies:
+`packages/dag-orchestration/`, `apps/server/src/dag/`, and `skills/t3-dag/` contain the DAG extension. Its SQLite schema is independent of the upstream migrations; native thread execution remains upstream.
+
+Outside the isolated directories, the fork modifies:
 
 - `apps/mobile/assets/context-chip-icons/provider-omp.png`
 - `apps/mobile/scripts/sync-context-chip-icons.mjs`
 - `apps/mobile/src/lib/contextChipIcons.generated.ts`
 - `apps/server/package.json`
+- `apps/server/src/mcp/McpHttpServer.ts`
 - `apps/server/src/policy/managedProviders.ts`
+- `apps/server/src/provider/AgentContextBudget.test.ts`
+- `apps/server/src/provider/agentContextBudget.json`
 - `apps/server/src/provider/builtInDrivers.ts`
 - `apps/server/src/provider/model-manifest.json`
 - `apps/server/src/provider/providerStatusCache.ts`
+- `apps/server/src/server.ts`
 - `apps/server/src/settingsSecrets.ts`
 - `apps/web/src/components/settings/CustomModelEditor.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx`
@@ -47,6 +53,8 @@ git rebase upstream/main
 
 Resolve registration conflicts by keeping upstream's registry shape and reapplying the OMP entry. On manifest conflicts, retain the OMP compatibility entry and bump `updatedAt` in `apps/server/src/provider/model-manifest.json` so the bundled manifest is newer than upstream's cached copy.
 
+After updating `feat/omp-provider`, rebase `feat/dag-orchestration` onto it. Keep the DAG HTTP, reactor, and MCP hooks in the server composition layer. Check that none of the persistence migrations, core orchestration, or WebSocket contracts changed relative to `feat/omp-provider`.
+
 After resolving manifests, regenerate the lockfile and mobile icon:
 
 ```sh
@@ -69,6 +77,8 @@ git diff --exit-code upstream/main -- packages/provider-acp packages/provider-pi
 ```
 
 Use an isolated T3 state directory and OMP workspace for smoke tests. Compare explicit and auto-discovered status; switch model and thinking level; accept and decline tool requests; interrupt a streaming turn and resume it. Test OMP as both the caller and the destination of `delegate_task` and in cross-provider handoff. Never point a test server at `~/.t3/userdata`.
+
+On the DAG branch, run `vp test run packages/dag-orchestration apps/server/src/dag apps/server/src/provider/AgentContextBudget.test.ts`. In isolated T3 state, check that an OMP worker can ask and resume after a reply, and that a gate blocks its dependent until approved. The default shared workspace creates no worktree.
 
 OMP 19.3.0 advertised HTTP MCP and called `delegate_task` through T3's authenticated streamable HTTP endpoint in an isolated adapter smoke. Keep HTTP enabled; the shared ACP runtime negotiates the transport. The smoke verified the tool transport and handler, not child orchestration.
 
