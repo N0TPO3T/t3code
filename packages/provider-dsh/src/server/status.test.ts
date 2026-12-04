@@ -123,7 +123,9 @@ it.live.each(["account", "key", "auth-failure", "malformed"])(
       yield* fs.makeDirectory(path.join(home, "profiles"));
       yield* fs.makeDirectory(path.join(home, "storages"));
       yield* fs.writeFileString(path.join(home, ".credentials.yaml"), "fake credentials");
-      yield* fs.writeFileString(path.join(home, "cordis.patch.yml"), "{}\n");
+      yield* fs.writeFileString(path.join(home, "cordis.patch.yml"), "[]\n");
+      const patchFile = path.join(home, "custom patch.yml");
+      yield* fs.writeFileString(patchFile, "[]\n");
       yield* fs.writeFileString(path.join(sessions, "existing.jsonl"), "original");
       const binaryPath = writeFakeCli({
         directory: home,
@@ -133,7 +135,7 @@ it.live.each(["account", "key", "auth-failure", "malformed"])(
       });
       const host = yield* HostProcess.Environment;
       const status = yield* checkDshProviderStatus(
-        decode({ binaryPath, profile: "configured-acp", extraArgs: '--patch "custom patch.yml"' }),
+        decode({ binaryPath, profile: "configured-acp", extraArgs: `--patch "${patchFile}"` }),
         {
           PATH: host.PATH ?? host.Path,
           DSH_HOME: home,
@@ -148,7 +150,7 @@ it.live.each(["account", "key", "auth-failure", "malformed"])(
       const { home: probeHome } = entries[1] as { home: string };
       expect(entries[1]).toMatchObject({
         home: probeHome,
-        args: ["--profile", "configured-acp", "--patch", path.resolve("custom patch.yml")],
+        args: ["--profile", "configured-acp", "--patch", patchFile],
         links: [".credentials.yaml", "storages", "cordis.patch.yml"],
       });
       expect(probeHome).not.toBe(home);
@@ -255,10 +257,13 @@ it.live.each([
 
 it.live.each([
   { label: "blank HOME", blank: true },
-  { label: "empty home patch", patch: "" },
-  { label: "comment-only home patch", patch: "# provider config goes here\n" },
+  { label: "empty home patch", patch: "", invalid: true },
+  { label: "comment-only home patch", patch: "# provider config goes here\n", invalid: true },
+  { label: "invalid home patch", patch: "[broken yaml\n", invalid: true },
+  { label: "empty CLI patch", cli: "", invalid: true },
+  { label: "invalid CLI patch", cli: "{}\n", invalid: true },
+  { label: "bare launcher on PATH", bare: true },
   { label: "empty patch list", patch: "[] # optional provider config\n" },
-  { label: "hook-only patch", patch: "- id: hooks\n  config: { timeout: 30 }\n" },
   {
     label: "credential patch",
     patch: "- id: credentials\n  config: { path: custom.yml }\n",
@@ -271,12 +276,14 @@ it.live.each([
     cli: "- id: llm-deepseek\n  config: { apiKeyEnv: ALTERNATE_KEY }\n",
     ready: true,
   },
-])("isolates the probe and classifies $label", ({ blank, patch, cli, ready }) =>
+])("isolates the probe and classifies $label", ({ blank, patch, cli, ready, invalid, bare }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const server = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const source = path.join(server, "dsh-store");
+    const bin = path.join(server, "bin");
+    yield* fs.makeDirectory(bin);
     const hostStore = path.join(server, ".dsh");
     const log = path.join(server, "wire.jsonl");
     yield* fs.makeDirectory(source);
@@ -293,19 +300,29 @@ it.live.each([
       yield* fs.writeFileString(path.join(server, "custom patch.yml"), cli);
       yield* fs.writeFileString(path.join(server, "also.yml"), "# unused\n[]\n");
     }
-    const binaryPath = writeFakeCli({
+    writeFakeCli({
       directory: server,
+      name: "dsh",
+      source: "console.log('dsh 9.9.9'); process.exit(1);",
+    });
+    const binaryPath = writeFakeCli({
+      directory: bin,
       name: "dsh",
       source: probeAgent,
       env: { PROBE_LOG: log, SCENARIO: "official-only", CHECK_PATCH: "true" },
     });
     const host = yield* HostProcess.Environment;
     const settings = decode({
-      binaryPath: `./${path.basename(binaryPath)}`,
+      binaryPath: bare ? "dsh" : `./bin/${path.basename(binaryPath)}`,
       dshHome: blank ? "" : "./dsh-store",
       extraArgs: cli === undefined ? "" : '--patch "./custom patch.yml" --patch=./also.yml',
     });
-    const env = { PATH: host.PATH ?? host.Path, ...(blank ? { HOME: "" } : {}) };
+    const delimiter = (yield* HostProcess.Platform) === "win32" ? ";" : ":";
+    const env = {
+      PATH: [bare ? bin : server, host.PATH ?? host.Path].filter(Boolean).join(delimiter),
+      HOME: blank ? "" : server,
+      DEEPSEEK_API_KEY: invalid ? "fake-placeholder-key" : undefined,
+    };
     let result;
     if (cli === "[]") {
       // Run the checker in a separate Node process so the fixture .env really is
@@ -348,17 +365,14 @@ console.log(JSON.stringify(result));
       true,
     );
     expect(acp.cwd).toBe(version.cwd);
-    expect(version).toMatchObject({ args: ["--version"], hasDotenv: false, hasKey: false });
-    expect(acp).toMatchObject({ hasDotenv: false, hasKey: false });
+    expect(version).toMatchObject({
+      args: ["--version"],
+      hasDotenv: false,
+      hasKey: Boolean(invalid),
+    });
+    expect(acp).toMatchObject({ hasDotenv: false, hasKey: Boolean(invalid) });
     expect(acp.links).toEqual(
-      blank
-        ? []
-        : [
-            "storages",
-            ...(patch?.split("\n").some((line) => line !== "" && !line.startsWith("#"))
-              ? ["cordis.patch.yml"]
-              : []),
-          ],
+      blank ? [] : ["storages", ...(patch === undefined ? [] : ["cordis.patch.yml"])],
     );
     if (cli !== undefined)
       expect(acp.args).toEqual([
@@ -374,10 +388,41 @@ console.log(JSON.stringify(result));
         status: "warning",
         message: expect.stringContaining("empty HOME"),
       });
+    } else if (invalid) {
+      expect(result).toMatchObject({
+        status: "warning",
+        message: expect.stringContaining("YAML array of loader patch entries"),
+      });
     } else if (ready) {
       expect(result).toMatchObject({ status: "ready", auth: { status: "unknown" } });
     } else {
       expect(result).toMatchObject({ status: "warning", auth: { status: "unauthenticated" } });
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("reports the same missing-key warning for a hook-only patch with or without comments", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const binaryPath = writeFakeCli({
+      directory: home,
+      name: "dsh",
+      source: probeAgent,
+      env: { PROBE_LOG: path.join(home, "wire.jsonl"), SCENARIO: "official-only" },
+    });
+    const host = yield* HostProcess.Environment;
+    const env = { PATH: host.PATH ?? host.Path, DSH_HOME: home };
+    for (const prefix of ["", "# provider: deepseek-official (unchanged)\n"]) {
+      yield* fs.writeFileString(
+        path.join(home, "cordis.patch.yml"),
+        `${prefix}- id: hooks\n  config: { timeout: 30 }\n`,
+      );
+      expect(yield* checkDshProviderStatus(decode({ binaryPath }), env)).toMatchObject({
+        status: "warning",
+        auth: { status: "unauthenticated" },
+      });
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
