@@ -13,9 +13,11 @@ import {
   spawnAndCollect,
   type ProviderProbeResult,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { createModelCapabilities } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -36,6 +38,7 @@ import { DSH_DEFAULT_PROFILE, type DshSettings } from "../settings.ts";
 import {
   DSH_DEFAULT_MODEL_SLUG,
   DSH_DRIVER_KIND,
+  DSH_INVALID_HOME_MESSAGE,
   DSH_MODEL_CONFIG_ID,
   DSH_REASONING_CONFIG_ID,
   DSH_SUPPORTED_RUNTIME_MODES,
@@ -172,6 +175,68 @@ const readOfficialKey = Schema.decodeUnknownOption(
   ),
 );
 
+const decodePatchList = Schema.decodeUnknownOption(
+  fromYaml(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
+);
+
+function classifyPatch(text: string): "blank" | "unrelated" | "uncertain" {
+  if (text.split(/\r?\n/).every((line) => /^\s*(?:#|$)/.test(line))) return "blank";
+  if (/(?:^|[\s[{:,-])!(?=[!\w<])/m.test(text)) return "uncertain";
+  const rows = decodePatchList(text);
+  if (Option.isNone(rows)) return "uncertain";
+  if (rows.value.length === 0) return "unrelated";
+  // Cordis accepts executable YAML tags and arbitrary plugins. Only ordinary
+  // overrides of hook rows are safe to classify as auth-independent.
+  if (/\b(?:api[-_]?key|credential|auth|env|provider|llm)[\w-]*\s*:/i.test(text))
+    return "uncertain";
+  return rows.value.every(
+    (row) =>
+      typeof row.id === "string" &&
+      /^(?:hooks?|hook-[\w-]+)$/.test(row.id) &&
+      Object.keys(row).every((key) => key === "id" || key === "config" || key === "disabled"),
+  )
+    ? "unrelated"
+    : "uncertain";
+}
+
+const resolveProbeArgs = Effect.fn("resolveProbeArgs")(function* (settings: DshSettings) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const cwd = yield* HostProcess.WorkingDirectory;
+  const home = yield* HostProcess.HomeDirectory;
+  const args = resolveDshLaunchArgs(settings);
+  const resolved = args.slice(0, 2);
+  let uncertain = args[1] !== DSH_DEFAULT_PROFILE;
+  for (let i = 2; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      resolved.push(...args.slice(i));
+      uncertain ||= i + 1 < args.length;
+      break;
+    }
+    const inline = arg.startsWith("--patch=");
+    const value = inline
+      ? arg.slice("--patch=".length)
+      : arg === "--patch"
+        ? args[i + 1]
+        : undefined;
+    if (!value || (!inline && value.startsWith("-"))) {
+      resolved.push(arg);
+      uncertain = true;
+      continue;
+    }
+    if (!inline) i++;
+    const patch = path.resolve(cwd, expandHomePath(value, home));
+    const text = yield* fs.readFileString(patch).pipe(Effect.option);
+    const kind = Option.isSome(text) ? classifyPatch(text.value) : "uncertain";
+    if (kind === "blank") continue; // DSH rejects blank documents instead of treating them as [].
+    uncertain ||= kind === "uncertain";
+    if (inline) resolved.push(`--patch=${patch}`);
+    else resolved.push("--patch", patch);
+  }
+  return { args: resolved, uncertain };
+});
+
 const hasDshOfficialCredential = Effect.fn("hasDshOfficialCredential")(function* (
   sourceHome: string,
   probeHome: string,
@@ -224,19 +289,19 @@ export const buildInitialDshProviderSnapshot = Effect.fn("buildInitialDshProvide
 
 const probeDshConfig = Effect.fn("probeDshConfig")(function* (
   binary: string,
-  settings: DshSettings,
+  launchArgs: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
   cwd: string,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const args = yield* resolveSpawnCommand(binary, resolveDshLaunchArgs(settings), { env });
+  const args = yield* resolveSpawnCommand(binary, launchArgs, { env });
   const child = yield* spawner.spawn(
     ChildProcess.make(args.command, args.args, {
       env,
       extendEnv: false,
       shell: args.shell,
       forceKillAfter: "1 second",
-    }),
+    }).pipe(ChildProcess.setCwd(cwd)),
   );
   const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const encoder = new TextEncoder();
@@ -283,7 +348,17 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const sourceDshHome = yield* resolveDshHome(settings.dshHome, processEnv);
-  const binary = yield* resolveDshBinaryPath(settings.binaryPath, processEnv);
+  const serverCwd = yield* HostProcess.WorkingDirectory;
+  const resolvedBinary = yield* resolveDshBinaryPath(settings.binaryPath, processEnv);
+  const binary = /[/\\]/.test(resolvedBinary)
+    ? path.resolve(serverCwd, resolvedBinary)
+    : ((settings.binaryPath === ""
+        ? null
+        : yield* resolveCommandPath(path.resolve(serverCwd, resolvedBinary), {
+            env: processEnv,
+          })) ??
+      (yield* resolveCommandPath(resolvedBinary, { env: processEnv })) ??
+      resolvedBinary);
   const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dsh-probe-" }).pipe(Effect.option);
   if (Option.isNone(tmp)) {
     return snapshot(settings, checkedAt, {
@@ -295,7 +370,18 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
     });
   }
   const tmpDshHome = tmp.value;
-  const env = providerProbeEnvironment({ ...processEnv, DSH_HOME: tmpDshHome });
+  const isolatedCwd = path.join(tmpDshHome, "cwd");
+  const cwdCreated = yield* fs.makeDirectory(isolatedCwd).pipe(Effect.result);
+  if (Result.isFailure(cwdCreated)) {
+    return snapshot(settings, checkedAt, {
+      installed: false,
+      version: null,
+      status: "error",
+      auth: { status: "unknown" },
+      message: "Could not create an isolated DSH probe working directory.",
+    });
+  }
+  const env = providerProbeEnvironment({ ...processEnv, DSH_HOME: tmpDshHome, PWD: isolatedCwd });
   const versionProbe = yield* Effect.gen(function* () {
     const spawn = yield* resolveSpawnCommand(binary, ["--version"], { env });
     return yield* spawnAndCollect(
@@ -304,7 +390,7 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
         env,
         extendEnv: false,
         shell: spawn.shell,
-      }),
+      }).pipe(ChildProcess.setCwd(isolatedCwd)),
     );
   }).pipe(
     Effect.timeoutOption(resolveProviderProbeTimeoutMs("dsh", DEFAULT_TIMEOUT_MS, processEnv)),
@@ -330,12 +416,24 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
     (text) => text.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/)?.[1] ?? null,
   );
   const config = yield* Effect.gen(function* () {
+    const launch = yield* resolveProbeArgs(settings);
+    let uncertain = launch.uncertain;
     // session/new writes to sessions/. Only forward the configuration needed for discovery.
-    for (const name of [DSH_CREDENTIALS_FILE, "storages", DSH_PATCH_FILE]) {
-      const source = path.join(sourceDshHome, name);
-      if (yield* fs.exists(source)) yield* fs.symlink(source, path.join(tmpDshHome, name));
+    if (sourceDshHome !== null) {
+      for (const name of [DSH_CREDENTIALS_FILE, "storages", DSH_PATCH_FILE]) {
+        const source = path.join(sourceDshHome, name);
+        if (!(yield* fs.exists(source))) continue;
+        if (name === DSH_PATCH_FILE) {
+          const text = yield* fs.readFileString(source).pipe(Effect.option);
+          const kind = Option.isSome(text) ? classifyPatch(text.value) : "uncertain";
+          if (kind === "blank") continue;
+          uncertain ||= kind === "uncertain";
+        }
+        yield* fs.symlink(source, path.join(tmpDshHome, name));
+      }
     }
-    return yield* probeDshConfig(binary, settings, env, tmpDshHome);
+    const options = yield* probeDshConfig(binary, launch.args, env, isolatedCwd);
+    return { options, uncertain };
   }).pipe(
     Effect.timeoutOption(resolveProviderProbeTimeoutMs("dsh", 12_000, processEnv)),
     Effect.orElseSucceed(() => Option.none()),
@@ -352,9 +450,17 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
           auth: { status: "unknown" },
           message: DSH_DISCOVERY_WARNING,
         },
-    Option.getOrUndefined(config),
+    Option.getOrUndefined(config)?.options,
     Boolean(processEnv.DEEPSEEK_API_KEY?.trim()),
   );
+  if (sourceDshHome === null) {
+    return {
+      ...discovered,
+      status: "warning" as const,
+      auth: { status: "unknown" as const },
+      message: DSH_INVALID_HOME_MESSAGE,
+    };
+  }
   if (discovered.status !== "ready") return discovered;
   const concrete = discovered.models.filter(
     ({ slug, isCustom }) => !isCustom && slug !== DSH_DEFAULT_MODEL_SLUG,
@@ -362,13 +468,7 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
   if (!concrete.every(({ slug }) => slug.startsWith("deepseek-official/"))) return discovered;
   // Only diagnose the built-in route's default credential reference. Custom launch
   // configuration can change that reference or even the credential store itself.
-  if (
-    (settings.profile || DSH_DEFAULT_PROFILE) !== DSH_DEFAULT_PROFILE ||
-    settings.extraArgs !== "" ||
-    (yield* fs.exists(path.join(tmpDshHome, DSH_PATCH_FILE)).pipe(Effect.orElseSucceed(() => true)))
-  ) {
-    return discovered;
-  }
+  if (Option.getOrUndefined(config)?.uncertain) return discovered;
   return (yield* hasDshOfficialCredential(sourceDshHome, tmpDshHome, processEnv))
     ? discovered
     : {

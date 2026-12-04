@@ -186,16 +186,16 @@ export const resolveDshHome = Effect.fn("resolveDshHome")(function* (
 ) {
   const path = yield* Path.Path;
   const cwd = yield* HostProcess.WorkingDirectory;
-  const windows = (yield* HostProcess.Platform) === "win32";
-  const home = path.resolve(
-    cwd,
-    environment.HOME ||
-      (windows ? environment.USERPROFILE : undefined) ||
-      (yield* HostProcess.HomeDirectory),
-  );
-  // An explicitly empty environment override clears the setting. Anchor relative homes
-  // to the server cwd before launching in a project so discovery sees the same store.
+  // Resolve against the server before launching in a project so both processes see one store.
+  // An explicitly empty DSH_HOME clears the setting; a tilde requires a usable HOME.
   const configured = (environment.DSH_HOME ?? settingsHome).trim();
+  if (configured !== "" && !/^~(?:$|[/\\])/.test(configured)) {
+    return path.resolve(cwd, configured);
+  }
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const configuredHome = environment.HOME ?? (windows ? environment.USERPROFILE : undefined);
+  if (configuredHome?.trim() === "") return null;
+  const home = path.resolve(cwd, configuredHome ?? (yield* HostProcess.HomeDirectory));
   return configured === ""
     ? path.join(home, ".dsh")
     : path.resolve(cwd, expandHomePath(configured, home));
@@ -342,15 +342,21 @@ export const dshPermissionDisposition: NonNullable<AcpAdapterV2Flavor["permissio
     ? "allow"
     : acpPermissionDisposition(policy, request);
 
+export const DSH_INVALID_HOME_MESSAGE =
+  "DSH cannot use an empty HOME. Set HOME to a directory or configure DSH_HOME for this provider instance.";
+
 export const makeDshAcpRuntime = Effect.fn("makeDshAcpRuntime")(function* (
   { runtimePolicy: _runtimePolicy, processEnvironment, ...input }: AcpAdapterV2RuntimeInput,
   settings: Pick<DshSettings, "binaryPath" | "profile" | "extraArgs" | "dshHome">,
   environment: NodeJS.ProcessEnv,
 ) {
+  const dshHome = yield* resolveDshHome(settings.dshHome, environment);
+  if (dshHome === null)
+    return yield* AcpErrors.AcpRequestError.invalidParams(DSH_INVALID_HOME_MESSAGE);
   const env = {
     ...environment,
     ...processEnvironment,
-    DSH_HOME: yield* resolveDshHome(settings.dshHome, environment),
+    DSH_HOME: dshHome,
   };
   const command = yield* resolveDshBinaryPath(settings.binaryPath, env);
   return yield* AcpSessionRuntime.make({

@@ -27,7 +27,7 @@ const services = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
   ),
 );
 
-it.live.each(["merged HOME", "cleared setting", "relative DSH_HOME"] as const)(
+it.live.each(["merged HOME", "blank HOME", "cleared setting", "relative DSH_HOME"] as const)(
   "uses the same isolated source and runtime home with %s",
   (scenario) =>
     Effect.gen(function* () {
@@ -96,9 +96,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         enabled: true,
         displayName: "Work DSH",
         environment: [
-          { name: "HOME", value: instanceHome, sensitive: false },
+          { name: "HOME", value: scenario === "blank HOME" ? "" : instanceHome, sensitive: false },
           { name: "DEEPSEEK_API_KEY", value: "instance-key", sensitive: true },
-          ...(scenario === "merged HOME"
+          ...(scenario === "merged HOME" || scenario === "blank HOME"
             ? []
             : [
                 {
@@ -118,10 +118,11 @@ for await (const line of createInterface({ input: process.stdin })) {
           DSH_HOME: undefined,
         }),
       );
-      expect(yield* instance.snapshot.refresh).toMatchObject({
+      const snapshot = yield* instance.snapshot.refresh;
+      expect(snapshot).toMatchObject({
         instanceId,
         driver: "dsh",
-        status: "ready",
+        status: scenario === "blank HOME" ? "warning" : "ready",
         version: "0.2.2-rc.5",
         displayName: "Work DSH",
         supportsTextGeneration: false,
@@ -134,13 +135,22 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       const threadId = ThreadId.make("thread-dsh");
       const modelSelection = { instanceId, model: "mock/work" };
-      const session = yield* instance.orchestrationAdapter.openSession({
+      const open = instance.orchestrationAdapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make("driver-session"),
         modelSelection,
         runtimePolicy,
       });
-      yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+      if (scenario === "blank HOME") {
+        expect(snapshot.message).toContain("Set HOME to a directory or configure DSH_HOME");
+        expect(yield* Effect.flip(open)).toMatchObject({
+          _tag: "ProviderAdapterOpenSessionError",
+          cause: { _tag: "AcpRequestError", errorMessage: expect.stringContaining("empty HOME") },
+        });
+      } else {
+        const session = yield* open;
+        yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+      }
       const entries = (yield* fs.readFileString(wireLog))
         .trim()
         .split("\n")
@@ -153,12 +163,16 @@ for await (const line of createInterface({ input: process.stdin })) {
         DEEPSEEK_API_KEY: "instance-key",
         stored: scenario === "relative DSH_HOME",
       });
-      expect(entries).toContainEqual({
-        args: ["--profile", "acp"],
-        DSH_HOME: sourceHome,
-        DEEPSEEK_API_KEY: "instance-key",
-        stored: scenario === "relative DSH_HOME",
-      });
+      if (scenario === "blank HOME") {
+        expect(entries).toHaveLength(2);
+      } else {
+        expect(entries).toContainEqual({
+          args: ["--profile", "acp"],
+          DSH_HOME: sourceHome,
+          DEEPSEEK_API_KEY: "instance-key",
+          stored: scenario === "relative DSH_HOME",
+        });
+      }
       expect(
         entries.every(
           (entry) =>

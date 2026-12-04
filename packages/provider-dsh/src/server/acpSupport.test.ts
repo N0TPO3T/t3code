@@ -57,6 +57,13 @@ it.effect(
       const overridden = yield* merge("~/dsh-settings", "~/dsh-instance");
       expect(overridden.DEEPSEEK_API_KEY).toBe("instance-only");
       expect(yield* resolve(overridden)).toBe(path.join(home, "dsh-instance"));
+      for (const HOME of ["", "   "]) {
+        expect(yield* resolve({ HOME })).toBeNull();
+        expect(yield* resolveDshHome("/unused", { HOME, DSH_HOME: "" })).toBeNull();
+        expect(yield* resolve({ HOME, DSH_HOME: path.join(home, "explicit") })).toBe(
+          path.join(home, "explicit"),
+        );
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

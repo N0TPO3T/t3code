@@ -1,12 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ACP_EMPTY_OPTION_VALUE } from "@t3tools/provider-acp/server/sessionConfig";
+import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as ChildProcess from "effect/process/ChildProcess";
 import { DshSettings } from "../settings.ts";
 import { checkDshProviderStatus } from "../testing.ts";
 
@@ -41,17 +43,26 @@ it.effect(
 );
 
 const probeAgent = String.raw`
-import { appendFileSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 const log = (value) => appendFileSync(process.env.PROBE_LOG, JSON.stringify(value) + "\n");
 const args = process.argv.slice(2);
 const home = process.env.DSH_HOME;
+const cwd = process.cwd();
+const hasDotenv = existsSync(join(cwd, ".env"));
+if (hasDotenv) process.loadEnvFile(join(cwd, ".env"));
+const hasKey = Boolean(process.env.DEEPSEEK_API_KEY);
 if (args[0] === "--version") {
+  log({ args, cwd, hasDotenv, hasKey });
   console.log("dsh 0.2.2-rc.5");
   process.exit(0);
 }
-log({ args, home, links: [".credentials.yaml", "storages", "cordis.patch.yml", "sessions", "profiles"].filter((name) => lstatSync(join(home, name), { throwIfNoEntry: false })?.isSymbolicLink()) });
+log({ args, home, cwd, hasDotenv, hasKey, links: [".credentials.yaml", "storages", "cordis.patch.yml", "sessions", "profiles"].filter((name) => lstatSync(join(home, name), { throwIfNoEntry: false })?.isSymbolicLink()) });
+for (const [i, arg] of args.entries()) {
+  const patch = arg === "--patch" ? args[i + 1] : arg.startsWith("--patch=") ? arg.slice(8) : undefined;
+  if (patch && process.env.CHECK_PATCH === "true") realpathSync(patch);
+}
 const official = { name: "Official Flash", value: '["deepseek-official","deepseek-v4-flash"]' };
 const accountPro = { name: "DeepSeek-V4-Pro", value: '["deepseek-account","deepseek-v4-pro"]' };
 const accountFlash = { name: "DeepSeek-V4.1-Flash", value: '["deepseek-account","deepseek-flash"]' };
@@ -134,24 +145,24 @@ it.live.each(["account", "key", "auth-failure", "malformed"])(
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line));
-      const probeHome = entries[0]?.home as string;
-      expect(entries[0]).toEqual({
+      const { home: probeHome } = entries[1] as { home: string };
+      expect(entries[1]).toMatchObject({
         home: probeHome,
-        args: ["--profile", "configured-acp", "--patch", "custom patch.yml"],
+        args: ["--profile", "configured-acp", "--patch", path.resolve("custom patch.yml")],
         links: [".credentials.yaml", "storages", "cordis.patch.yml"],
       });
       expect(probeHome).not.toBe(home);
       expect(yield* fs.exists(probeHome)).toBe(false);
       expect(yield* fs.readDirectory(sessions)).toEqual(["existing.jsonl"]);
       expect(yield* fs.readFileString(path.join(sessions, "existing.jsonl"))).toBe("original");
-      expect(entries[2]).toEqual({
+      expect(entries[3]).toEqual({
         method: "session/new",
-        params: { cwd: probeHome, mcpServers: [] },
+        params: { cwd: path.join(probeHome, "cwd"), mcpServers: [] },
       });
       expect(entries.at(-1)).toEqual({ eof: true });
       expect(status).toMatchObject({ installed: true, version: "0.2.2-rc.5" });
       if (scenario === "account" || scenario === "key") {
-        expect(entries[3]).toEqual({
+        expect(entries[4]).toEqual({
           method: "session/close",
           params: { sessionId: "probe-only" },
         });
@@ -238,6 +249,135 @@ it.live.each([
     if (status === "warning") {
       expect(result.auth.status).toBe("unauthenticated");
       expect(result.message).toContain("Sign in via `dsh` or configure DEEPSEEK_API_KEY");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([
+  { label: "blank HOME", blank: true },
+  { label: "empty home patch", patch: "" },
+  { label: "comment-only home patch", patch: "# provider config goes here\n" },
+  { label: "empty patch list", patch: "[] # optional provider config\n" },
+  { label: "hook-only patch", patch: "- id: hooks\n  config: { timeout: 30 }\n" },
+  {
+    label: "credential patch",
+    patch: "- id: credentials\n  config: { path: custom.yml }\n",
+    ready: true,
+  },
+  { label: "unrecognized patch", patch: "- insert: [{ name: ./custom-plugin.js }]\n", ready: true },
+  { label: "relative no-op CLI patches", cli: "[]" },
+  {
+    label: "relative LLM CLI patch",
+    cli: "- id: llm-deepseek\n  config: { apiKeyEnv: ALTERNATE_KEY }\n",
+    ready: true,
+  },
+])("isolates the probe and classifies $label", ({ blank, patch, cli, ready }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const server = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const source = path.join(server, "dsh-store");
+    const hostStore = path.join(server, ".dsh");
+    const log = path.join(server, "wire.jsonl");
+    yield* fs.makeDirectory(source);
+    yield* fs.makeDirectory(hostStore);
+    yield* fs.writeFileString(path.join(server, ".env"), "DEEPSEEK_API_KEY=server-only-key\n");
+    yield* fs.writeFileString(
+      path.join(hostStore, ".credentials.yaml"),
+      "version: 1\nrefs: { DEEPSEEK_API_KEY: host-stored-key }\n",
+    );
+    yield* fs.writeFileString(path.join(source, "storages"), "source marker");
+    if (patch !== undefined)
+      yield* fs.writeFileString(path.join(source, "cordis.patch.yml"), patch);
+    if (cli !== undefined) {
+      yield* fs.writeFileString(path.join(server, "custom patch.yml"), cli);
+      yield* fs.writeFileString(path.join(server, "also.yml"), "# unused\n[]\n");
+    }
+    const binaryPath = writeFakeCli({
+      directory: server,
+      name: "dsh",
+      source: probeAgent,
+      env: { PROBE_LOG: log, SCENARIO: "official-only", CHECK_PATCH: "true" },
+    });
+    const host = yield* HostProcess.Environment;
+    const settings = decode({
+      binaryPath: `./${path.basename(binaryPath)}`,
+      dshHome: blank ? "" : "./dsh-store",
+      extraArgs: cli === undefined ? "" : '--patch "./custom patch.yml" --patch=./also.yml',
+    });
+    const env = { PATH: host.PATH ?? host.Path, ...(blank ? { HOME: "" } : {}) };
+    let result;
+    if (cli === "[]") {
+      // Run the checker in a separate Node process so the fixture .env really is
+      // in the server process's OS cwd, without changing the test runner's cwd.
+      const node = yield* HostProcess.ExecutablePath;
+      const command = ChildProcess.make(
+        node,
+        [
+          "--input-type=module",
+          "-e",
+          `
+import * as Effect from ${JSON.stringify(import.meta.resolve("effect/Effect"))};
+import * as NodeServices from ${JSON.stringify(import.meta.resolve("@effect/platform-node/NodeServices"))};
+import { checkDshProviderStatus } from ${JSON.stringify(import.meta.resolve("../testing.ts"))};
+const result = await Effect.runPromise(checkDshProviderStatus(
+  ${JSON.stringify(settings)}, process.env
+).pipe(Effect.provide(NodeServices.layer)));
+console.log(JSON.stringify(result));
+`,
+        ],
+        { cwd: server, env, extendEnv: false },
+      );
+      const output = yield* spawnAndCollect(node, command);
+      expect(output.code, output.stderr).toBe(0);
+      result = JSON.parse(output.stdout);
+    } else {
+      result = yield* checkDshProviderStatus(settings, env).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, server),
+        Effect.provideService(HostProcess.WorkingDirectory, server),
+      );
+    }
+    const [version, acp] = (yield* fs.readFileString(log))
+      .trim()
+      .split("\n")
+      .map((entry) => JSON.parse(entry));
+    const probeHome = acp.home as string;
+    const cwd = path.join(probeHome, "cwd");
+    // macOS can canonicalize /var to /private/var when the child reports process.cwd().
+    expect(path.normalize(version.cwd).endsWith(path.basename(probeHome) + path.sep + "cwd")).toBe(
+      true,
+    );
+    expect(acp.cwd).toBe(version.cwd);
+    expect(version).toMatchObject({ args: ["--version"], hasDotenv: false, hasKey: false });
+    expect(acp).toMatchObject({ hasDotenv: false, hasKey: false });
+    expect(acp.links).toEqual(
+      blank
+        ? []
+        : [
+            "storages",
+            ...(patch?.split("\n").some((line) => line !== "" && !line.startsWith("#"))
+              ? ["cordis.patch.yml"]
+              : []),
+          ],
+    );
+    if (cli !== undefined)
+      expect(acp.args).toEqual([
+        "--profile",
+        "acp",
+        "--patch",
+        path.join(server, "custom patch.yml"),
+        `--patch=${path.join(server, "also.yml")}`,
+      ]);
+    expect(yield* fs.exists(cwd)).toBe(false);
+    if (blank) {
+      expect(result).toMatchObject({
+        status: "warning",
+        message: expect.stringContaining("empty HOME"),
+      });
+    } else if (ready) {
+      expect(result).toMatchObject({ status: "ready", auth: { status: "unknown" } });
+    } else {
+      expect(result).toMatchObject({ status: "warning", auth: { status: "unauthenticated" } });
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
