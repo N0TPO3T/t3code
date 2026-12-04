@@ -8,6 +8,9 @@ import * as Http from "./SubagentCleanupHttp.ts";
 import * as Service from "./SubagentCleanupService.ts";
 import * as Store from "./SubagentCleanupStore.ts";
 
+import * as DeleteGuard from "./SubagentDeleteGuard.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+
 const sweeper = Layer.effectDiscard(
   Effect.gen(function* () {
     const { sweep, isTracked, settingsChanges, onSettingsChanged } =
@@ -66,5 +69,7 @@ const sweeper = Layer.effectDiscard(
 
 export const layer = Layer.merge(Http.layer, sweeper).pipe(
   Layer.provide(Service.layer),
+  Layer.provide(DeleteGuard.layer),
+  Layer.provide(ThreadCommandExecutor.layer),
   Layer.provide(Store.layer),
 );

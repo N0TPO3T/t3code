@@ -47,6 +47,7 @@ import * as Http from "./SubagentCleanupHttp.ts";
 import * as Service from "./SubagentCleanupService.ts";
 import * as Store from "./SubagentCleanupStore.ts";
 import * as DeleteGuard from "./SubagentDeleteGuard.ts";
+import * as CommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 
 const t0 = Date.parse("2026-01-01T00:00:00Z");
 const now = DateTime.makeUnsafe(t0);
@@ -144,7 +145,7 @@ const fixtureFor = (corrupt?: string) =>
     const layer = Service.layer.pipe(
       Layer.provideMerge(Store.layer),
       Layer.provideMerge(DeleteGuard.layer),
-      Layer.provide(
+      Layer.provideMerge(
         Layer.mergeAll(
           Layer.succeedContext(config),
           Layer.mock(ServerSettingsService)({
@@ -207,39 +208,50 @@ const fixtureFor = (corrupt?: string) =>
                 return liveSessions.delete(providerSessionId);
               }),
           }),
-          Layer.mock(OrchestratorV2)({
-            dispatch: (command) =>
-              beforeDispatch(command).pipe(
-                Effect.andThen(
-                  Effect.sync(() => {
-                    switch (command.type) {
-                      case "message.dispatch":
-                        workingRecords.add(command.threadId);
-                        break;
-                      case "thread.pin":
-                        shells.set(command.threadId, {
-                          ...shells.get(command.threadId)!,
-                          pinnedAt: now,
-                        });
-                        break;
-                      case "thread.create":
-                        if (!("lineage" in command)) throw new Error("Missing fixture lineage");
-                        shells.set(command.threadId, shell(command.threadId, worker, true));
-                        break;
-                      case "thread.delete":
-                        deleted.push(command.threadId);
-                        shells.delete(command.threadId);
-                        break;
-                      default:
-                        throw new Error("Unexpected command: " + command.type);
-                    }
-                    return {} as OrchestratorV2DispatchResult;
-                  }),
-                ),
-              ),
-          }),
+          Layer.unwrap(
+            Effect.gen(function* () {
+              const executor = yield* CommandExecutor.ThreadCommandExecutor;
+              return Layer.mock(OrchestratorV2)({
+                dispatch: (command) => {
+                  const record = beforeDispatch(command).pipe(
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        switch (command.type) {
+                          case "message.dispatch":
+                            workingRecords.add(command.threadId);
+                            break;
+                          case "thread.pin":
+                            shells.set(command.threadId, {
+                              ...shells.get(command.threadId)!,
+                              pinnedAt: now,
+                            });
+                            break;
+                          case "thread.create":
+                            if (!("lineage" in command)) throw new Error("Missing fixture lineage");
+                            shells.set(command.threadId, shell(command.threadId, worker, true));
+                            break;
+                          case "thread.delete":
+                            deleted.push(command.threadId);
+                            shells.delete(command.threadId);
+                            break;
+                          default:
+                            throw new Error("Unexpected command: " + command.type);
+                        }
+                        return {} as OrchestratorV2DispatchResult;
+                      }),
+                    ),
+                  );
+                  if (command.type === "thread.delete")
+                    return executor.withDeletionLock(executor.withLock(command.threadId, record));
+                  if ("threadId" in command) return executor.withLock(command.threadId, record);
+                  return record;
+                },
+              });
+            }),
+          ),
         ),
       ),
+      Layer.provide(CommandExecutor.layer),
     );
     const context = yield* Layer.build(layer);
     const service = Context.get(context, Service.SubagentCleanupService);
