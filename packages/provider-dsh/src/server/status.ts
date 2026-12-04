@@ -34,7 +34,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpClient from "effect-acp/client";
 import type { SessionConfigOption } from "effect-acp/compat";
-import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
+import { parseDocument } from "yaml";
 import { DSH_DEFAULT_PROFILE, type DshSettings } from "../settings.ts";
 import {
   DSH_DEFAULT_MODEL_SLUG,
@@ -177,45 +177,50 @@ const readOfficialKey = Schema.decodeUnknownOption(
 );
 
 function classifyPatch(text: string): "invalid" | "unrelated" | "uncertain" {
-  const document = parseDocument(text);
+  const document = parseDocument(text, { merge: true });
   if (document.errors.length > 0) return "invalid";
+  let rows: unknown;
+  try {
+    // Resolve aliases and merges without evaluating Cordis-specific tags.
+    rows = document.toJS();
+  } catch {
+    return "invalid";
+  }
+  if (!Array.isArray(rows) || !rows.every(isPatchMapping)) return "invalid";
   // Cordis supports tags this parser does not interpret (such as !!js).
   if (document.warnings.length > 0) return "uncertain";
-  const rows = document.contents;
-  if (!isSeq(rows)) return "invalid";
-  const entries = rows.items;
-  if (!entries.every((entry) => isMap(entry))) return "invalid";
-  for (const row of entries) {
-    const id = row.get("id");
+  for (const row of rows) {
     if (
-      typeof id !== "string" ||
-      !/^(?:hooks?|hook-[\w-]+)$/.test(id) ||
-      !row.items.every(
-        ({ key }) =>
-          isScalar(key) &&
-          (key.value === "id" || key.value === "config" || key.value === "disabled"),
-      )
+      typeof row.id !== "string" ||
+      !/^(?:hooks?|hook-[\w-]+)$/.test(row.id) ||
+      !Object.keys(row).every((key) => key === "id" || key === "config" || key === "disabled")
     )
       return "uncertain";
   }
-  let uncertain = false;
-  visit(document, {
-    Alias() {
-      uncertain = true;
-      return visit.BREAK;
-    },
-    Pair(_, pair) {
-      if (
-        !isScalar(pair.key) ||
-        typeof pair.key.value !== "string" ||
-        /^(?:api[-_]?key|credential|auth|env|provider|llm)/i.test(pair.key.value)
-      ) {
-        uncertain = true;
-        return visit.BREAK;
+  const seen = new Set<object>();
+  const pending: unknown[] = [rows];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) pending.push(item);
+    } else if (isPatchMapping(node)) {
+      for (const [key, value] of Object.entries(node)) {
+        if (/^(?:api[-_]?key|credential|auth|env|provider|llm)/i.test(key)) return "uncertain";
+        pending.push(value);
       }
-    },
-  });
-  return uncertain ? "uncertain" : "unrelated";
+    } else {
+      return "uncertain";
+    }
+  }
+  return "unrelated";
+}
+
+function isPatchMapping(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype
+  );
 }
 
 const resolveProbeArgs = Effect.fn("resolveProbeArgs")(function* (settings: DshSettings) {

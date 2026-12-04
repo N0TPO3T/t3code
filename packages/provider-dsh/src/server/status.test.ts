@@ -260,6 +260,13 @@ it.live.each([
   { label: "empty home patch", patch: "", invalid: true },
   { label: "comment-only home patch", patch: "# provider config goes here\n", invalid: true },
   { label: "invalid home patch", patch: "[broken yaml\n", invalid: true },
+  { label: "unresolved alias", patch: "- *missing\n", invalid: true },
+  { label: "alias resolving to a non-object", patch: "- &scalar 1\n- *scalar\n", invalid: true },
+  {
+    label: "aliased LLM credential patch",
+    patch: "- &llm {id: llm-deepseek, config: {apiKeyEnv: ALTERNATE_KEY}}\n- *llm\n",
+    ready: true,
+  },
   { label: "empty CLI patch", cli: "", invalid: true },
   { label: "invalid CLI patch", cli: "{}\n", invalid: true },
   { label: "bare launcher on PATH", bare: true },
@@ -423,6 +430,38 @@ it.live("reports the same missing-key warning for a hook-only patch with or with
         status: "warning",
         auth: { status: "unauthenticated" },
       });
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([
+  { label: "with a key", key: "placeholder-key" },
+  { label: "without a key", key: undefined },
+])("classifies aliased and expanded hook patches identically $label", ({ key }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const binaryPath = writeFakeCli({
+      directory: home,
+      name: "dsh",
+      source: probeAgent,
+      env: { PROBE_LOG: path.join(home, "wire.jsonl"), SCENARIO: "official-only" },
+    });
+    const host = yield* HostProcess.Environment;
+    const env = { PATH: host.PATH ?? host.Path, DSH_HOME: home, DEEPSEEK_API_KEY: key };
+    for (const patch of [
+      "- &hook {id: hooks, config: {timeout: 30}}\n- *hook",
+      "- {id: hooks, config: {timeout: 30}}\n- {id: hooks, config: {timeout: 30}}",
+      "- id: hooks\n  config: &config {timeout: 30, nested: *config}\n",
+      "- id: hooks\n  config: &config {timeout: 30}\n- id: hooks\n  config: {<<: *config}\n",
+    ]) {
+      yield* fs.writeFileString(path.join(home, "cordis.patch.yml"), patch);
+      expect(yield* checkDshProviderStatus(decode({ binaryPath }), env)).toMatchObject(
+        key === undefined
+          ? { status: "warning", auth: { status: "unauthenticated" } }
+          : { status: "ready" },
+      );
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
