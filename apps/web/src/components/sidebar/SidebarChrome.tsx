@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  NetworkIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -14,7 +20,11 @@ import {
 } from "../../navigationHistory";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
-import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
+import {
+  useIssuesSupported,
+  usePrimaryEnvironmentId,
+  usePullRequestsSupported,
+} from "../../state/environments";
 import { T3Wordmark } from "../T3Wordmark";
 import {
   resolveEnvironmentIdentificationPillLabel,
@@ -22,6 +32,7 @@ import {
   SidebarStageBackdrop,
   useEnvironmentStageLabel,
 } from "../SidebarStageBackdrop";
+import { useDagInboxSummary } from "../dag/useDagData";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -233,6 +244,9 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const isOnUtilityPage = useLocation({
     select: (location) => isSidebarUtilityPage(location.pathname),
   });
+  const isOnDagPage = useLocation({ select: (location) => location.pathname === "/dag" });
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const { needsYouCount } = useDagInboxSummary(primaryEnvironmentId);
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
   const closeMobileSidebar = () => {
@@ -306,6 +320,25 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             onClick={handleUsageClick}
           />
         </>
+      )}
+      {(!isOnUtilityPage || isOnDagPage) && (
+        <SidebarUtilityItem
+          label={gt`DAG orchestration`}
+          icon={
+            <span className="relative grid place-items-center">
+              <NetworkIcon className="size-4" />
+              {needsYouCount > 0 && (
+                <Badge variant="warning" size="sm" className="absolute -end-3 -top-2">
+                  {needsYouCount}
+                </Badge>
+              )}
+            </span>
+          }
+          onClick={() => {
+            closeMobileSidebar();
+            void navigate({ to: "/dag" });
+          }}
+        />
       )}
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />

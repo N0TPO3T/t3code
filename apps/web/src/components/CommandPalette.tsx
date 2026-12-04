@@ -76,6 +76,7 @@ import {
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
+  NetworkIcon,
   PaletteIcon,
   RotateCcwIcon,
   SettingsIcon,
@@ -1887,6 +1888,17 @@ function OpenCommandPaletteDialog(props: {
       },
     });
   }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:dag",
+    title: gt`Open DAG orchestration`,
+    searchTerms: ["dag", "orchestration", "multi-agent", "pipeline", "gates", "inbox", "needs you"],
+    icon: <NetworkIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/dag" });
+    },
+  });
 
   actionItems.push({
     kind: "action",

@@ -1184,6 +1184,9 @@ importers:
       '@t3tools/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@t3tools/dag-orchestration':
+        specifier: workspace:*
+        version: link:../../packages/dag-orchestration
       '@t3tools/provider-core':
         specifier: workspace:*
         version: link:../../packages/provider-core

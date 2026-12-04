@@ -10,6 +10,8 @@ OMP instances inherit operational host variables such as `PATH`, `HOME`, and `PI
 
 `packages/dag-orchestration/`, `apps/server/src/dag/`, and `skills/t3-dag/` contain the DAG extension. Its SQLite schema is independent of the upstream migrations; native thread execution remains upstream.
 
+The Web DAG workspace lives in `apps/web/src/components/dag/`, `apps/web/src/lib/dagClient.ts`, `apps/web/src/lib/dagClient.test.ts`, and `apps/web/src/routes/_chat.dag.tsx`. It uses the environment's authenticated HTTP session for both reads and live events; the sidebar and the DAG page share the same event stream.
+
 Outside the isolated directories, the fork modifies:
 
 - `apps/mobile/assets/context-chip-icons/provider-omp.png`
@@ -25,15 +27,32 @@ Outside the isolated directories, the fork modifies:
 - `apps/server/src/provider/providerStatusCache.ts`
 - `apps/server/src/server.ts`
 - `apps/server/src/settingsSecrets.ts`
+- `apps/web/package.json`
+- `apps/web/src/components/CommandPalette.tsx`
 - `apps/web/src/components/settings/CustomModelEditor.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.tsx`
 - `apps/web/src/components/settings/customModelEditor.logic.test.ts`
 - `apps/web/src/components/settings/customModelEditor.logic.ts`
 - `apps/web/src/components/settings/settingsSearch.ts`
+- `apps/web/src/components/sidebar/SidebarChrome.tsx`
+- `apps/web/src/components/sidebar/mainAppLocation.ts`
+- `apps/web/src/i18n/translations/de.json`
+- `apps/web/src/i18n/translations/en.json`
+- `apps/web/src/i18n/translations/es.json`
+- `apps/web/src/i18n/translations/fr.json`
+- `apps/web/src/i18n/translations/ja.json`
+- `apps/web/src/i18n/translations/ko.json`
+- `apps/web/src/i18n/translations/pl.json`
+- `apps/web/src/i18n/translations/pt-BR.json`
+- `apps/web/src/i18n/translations/ru.json`
+- `apps/web/src/i18n/translations/sv.json`
+- `apps/web/src/i18n/translations/zh.json`
 - `apps/web/src/providerModels.ts`
+- `apps/web/src/routeTree.gen.ts`
 - `docs/fork-omp-sync.md`
 - `packages/client-runtime/package.json`
+- `packages/client-runtime/src/authorization/index.ts`
 - `packages/client-runtime/src/providerClients.ts`
 - `packages/contracts/src/model.ts`
 - `packages/contracts/src/settings.ts`
@@ -83,14 +102,23 @@ git diff --exit-code upstream/main -- packages/provider-acp packages/provider-pi
 
 Use an isolated T3 state directory and OMP workspace for smoke tests. Compare explicit and auto-discovered status; switch model and thinking level; accept and decline tool requests; interrupt a streaming turn and resume it. Test OMP as both the caller and the destination of `delegate_task` and in cross-provider handoff. Never point a test server at `~/.t3/userdata`.
 
+When rebasing `feat/dag-orchestration`, retain the `/dag` sidebar and command palette entries. Regenerate the Web catalogs and TanStack route tree from source:
+
+```sh
+. "$HOME/.config/vite-plus/env"
+vp run --filter @t3tools/web i18n:generate
+vp run --filter @t3tools/web build
+```
+
 On `feat/dag-orchestration`, run the DAG checks and verify the isolation boundary:
 
 ```sh
 . "$HOME/.config/vite-plus/env"
 vp test run packages/dag-orchestration apps/server/src/dag apps/server/src/provider/AgentContextBudget.test.ts
-vp run --filter @t3tools/dag-orchestration --filter t3 typecheck
+vp test run apps/web/src/lib/dagClient.test.ts
+vp test run --project '*browser*' apps/web/src/components/dag/DagPage.browser.test.tsx
+vp run --no-cache --filter @t3tools/dag-orchestration --filter t3 --filter @t3tools/web typecheck
 git diff --exit-code feat/omp-provider -- apps/server/src/persistence/Migrations.ts apps/server/src/persistence/Migrations apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/orchestration-v2/ProjectionStore.ts packages/contracts/src/orchestrationV2.ts packages/contracts/src/rpc.ts apps/server/src/ws.ts packages/provider-acp packages/provider-pi packages/provider-acp-registry packages/provider-omp
-git diff --exit-code feat/omp-provider -- apps/web
 ```
 
 In isolated T3 state, check that an OMP worker can ask and resume after a reply, and that a gate blocks its dependent until approved. The default shared workspace creates no worktree.
