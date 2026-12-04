@@ -122,6 +122,13 @@
       ]
     },
     {
+      "driver": "dsh",
+      "t3CodeRange": ">=0.0.46",
+      "versionPattern": "^(0\\.2\\.2)-rc\\.5$",
+      "recommendedRange": ">=0.2.2",
+      "ranges": [{ "range": ">=0.2.2", "status": "supported" }]
+    },
+    {
       "driver": "omp",
       "t3CodeRange": ">=0.0.46",
       "recommendedRange": ">=19.0.0",

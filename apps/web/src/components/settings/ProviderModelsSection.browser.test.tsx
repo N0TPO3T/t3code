@@ -279,3 +279,19 @@ it("saves OMP Thinking as reasoning when chosen from the Option id menu", async 
     }),
   ]);
 });
+
+it("saves a provider-qualified DSH model slug", async () => {
+  const onChange = vi.fn(async () => true);
+  await using screen = await render(
+    section({ driverKind: ProviderDriverKind.make("dsh"), onChange }),
+  );
+  await screen.getByRole("button", { name: "Add custom model" }).click();
+  await userEvent.fill(
+    screen.getByPlaceholder("deepseek-account/deepseek-flash"),
+    "custom/org/model",
+  );
+  await screen.getByRole("button", { name: "Add", exact: true }).click();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith([
+    expect.objectContaining({ slug: "custom/org/model" }),
+  ]);
+});

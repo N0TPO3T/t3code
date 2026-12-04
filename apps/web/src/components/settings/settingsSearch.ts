@@ -888,6 +888,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/maintenance",
     searchTerms: [
       msg("installed cli versions newer available codex claude cursor grok fx kiro opencode"),
+      "dsh deepseek harness 深度求索",
       "omp oh-my-pi",
     ],
     scope: "environment-defaults",
@@ -1132,6 +1133,7 @@ export const SETTINGS_SEARCH_ITEMS = [
       msg(
         "agents cli codex claude cursor grok fx kiro opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume",
       ),
+      "dsh deepseek harness 深度求索 acp profile dsh_home deepseek_api_key",
       "omp oh-my-pi",
     ],
   },

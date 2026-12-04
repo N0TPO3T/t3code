@@ -38,6 +38,7 @@ const EXPORT_WORKSPACES = [
   "packages/provider-cursor",
   "packages/provider-fx",
   "packages/provider-kiro",
+  "packages/provider-dsh",
   "packages/provider-omp",
   "packages/dag-orchestration",
   "packages/secret-provider-core",

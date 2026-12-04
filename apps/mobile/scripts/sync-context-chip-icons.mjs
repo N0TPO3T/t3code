@@ -63,16 +63,19 @@ async function lucideSvg(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 }
 
-async function renderIcon(token, svg) {
+async function renderIcon(token, svg, size = 64) {
   const sized = svg
     .replace(/^<svg[^>]*?>/, (tag) =>
       tag
         .replace(/ (?:width|height)="[^"]*"/g, "")
-        .replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" '),
+        .replace(
+          "<svg ",
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" `,
+        ),
     )
     .replaceAll("currentColor", "#ffffff");
-  await sharp(Buffer.from(sized), { density: 72 * (64 / 24) })
-    .resize(64, 64)
+  await sharp(Buffer.from(sized), { density: 72 * (size / 24) })
+    .resize(size, size)
     .png()
     .toFile(NodePath.join(outputDirectory, `${token}.png`));
 }
@@ -100,7 +103,7 @@ function bundledPath(viewBox) {
   return path;
 }
 const packageClients = await Promise.all(
-  ["cursor", "fx", "kiro", "muse", "omp", "opencode", "pi"].map(async (name) => {
+  ["cursor", "dsh", "fx", "kiro", "muse", "omp", "opencode", "pi"].map(async (name) => {
     const module = await import(
       NodeURL.pathToFileURL(
         NodePath.join(repositoryRoot, `packages/provider-${name}/src/client.ts`),
@@ -154,7 +157,7 @@ const providerLogos = [
   }),
 ];
 for (const { driverKind, svg } of providerLogos) {
-  await renderIcon(`provider-${driverKind}`, svg);
+  await renderIcon(`provider-${driverKind}`, svg, driverKind === "dsh" ? 32 : 64);
 }
 
 const tokens = [...lucideIcons, "skill"].sort();
