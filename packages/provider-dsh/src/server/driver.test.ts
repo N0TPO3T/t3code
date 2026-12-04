@@ -27,26 +27,39 @@ const services = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
   ),
 );
 
-it.live(
-  "refreshes a native instance without leaking the host's API keys or using its sessions",
-  () =>
+it.live.each(["merged HOME", "cleared setting", "relative DSH_HOME"] as const)(
+  "uses the same isolated source and runtime home with %s",
+  (scenario) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const home = yield* fs.makeTempDirectoryScoped();
-      const sourceHome = path.join(home, "work-dsh-home");
-      yield* fs.makeDirectory(sourceHome);
+      const instanceHome = path.join(home, "instance");
+      const configuredHome = path.join(home, "configured");
+      const project = path.join(home, "project");
+      const serverCwd = yield* HostProcess.WorkingDirectory;
+      const relativeHome = path.relative(serverCwd, configuredHome);
+      const sourceHome =
+        scenario === "relative DSH_HOME" ? configuredHome : path.join(instanceHome, ".dsh");
+      for (const dir of [instanceHome, configuredHome, project, path.join(home, ".dsh")]) {
+        yield* fs.makeDirectory(dir);
+      }
+      for (const dir of [configuredHome, path.join(home, ".dsh")]) {
+        yield* fs.writeFileString(path.join(dir, ".credentials.yaml"), "fixture");
+      }
       const wireLog = path.join(home, "driver.ndjson");
       const binaryPath = writeFakeCli({
         directory: home,
         name: "dsh",
         env: { DSH_WIRE_LOG: wireLog },
         source: String.raw`
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 const { DSH_HOME, DEEPSEEK_API_KEY, OPENAI_API_KEY } = process.env;
 const args = process.argv.slice(2);
-appendFileSync(process.env.DSH_WIRE_LOG, JSON.stringify({ args, DSH_HOME, DEEPSEEK_API_KEY, OPENAI_API_KEY }) + "\n");
+const stored = existsSync(join(DSH_HOME, ".credentials.yaml"));
+appendFileSync(process.env.DSH_WIRE_LOG, JSON.stringify({ args, DSH_HOME, DEEPSEEK_API_KEY, OPENAI_API_KEY, stored }) + "\n");
 if (args[0] === "--version") {
   console.log("dsh 0.2.2-rc.5");
   process.exit(0);
@@ -75,17 +88,34 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       const instance = yield* DshDriver.create({
         instanceId,
-        config: { ...defaults, binaryPath, dshHome: "~/work-dsh-home" },
+        config: {
+          ...defaults,
+          binaryPath,
+          dshHome: scenario === "cleared setting" ? configuredHome : "",
+        },
         enabled: true,
         displayName: "Work DSH",
-        environment: [{ name: "DEEPSEEK_API_KEY", value: "instance-key", sensitive: true }],
+        environment: [
+          { name: "HOME", value: instanceHome, sensitive: false },
+          { name: "DEEPSEEK_API_KEY", value: "instance-key", sensitive: true },
+          ...(scenario === "merged HOME"
+            ? []
+            : [
+                {
+                  name: "DSH_HOME",
+                  value: scenario === "cleared setting" ? "" : relativeHome,
+                  sensitive: false,
+                },
+              ]),
+        ],
       }).pipe(
         Effect.provideService(HostProcess.HomeDirectory, home),
         Effect.provideService(HostProcess.Environment, {
           ...process.env,
           DEEPSEEK_API_KEY: "host-key",
           OPENAI_API_KEY: "unrelated-host-key",
-          DSH_HOME: path.join(home, "ignore"),
+          HOME: home,
+          DSH_HOME: undefined,
         }),
       );
       expect(yield* instance.snapshot.refresh).toMatchObject({
@@ -100,7 +130,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
         runtimeMode: "approval-required",
         interactionMode: "default",
-        cwd: home,
+        cwd: project,
       });
       const threadId = ThreadId.make("thread-dsh");
       const modelSelection = { instanceId, model: "mock/work" };
@@ -121,11 +151,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         args: ["--profile", "acp"],
         DSH_HOME: probeHome,
         DEEPSEEK_API_KEY: "instance-key",
+        stored: scenario === "relative DSH_HOME",
       });
       expect(entries).toContainEqual({
         args: ["--profile", "acp"],
         DSH_HOME: sourceHome,
         DEEPSEEK_API_KEY: "instance-key",
+        stored: scenario === "relative DSH_HOME",
       });
       expect(
         entries.every(

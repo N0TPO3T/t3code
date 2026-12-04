@@ -1,6 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - use the same dotenv parser as the DSH CLI.
+import * as NodeUtil from "node:util";
 import type { ProviderOptionDescriptor, ServerProviderModel } from "@t3tools/contracts";
 import { acpProviderOptionDescriptors } from "@t3tools/provider-acp/server/sessionConfig";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   buildServerProvider,
   DEFAULT_TIMEOUT_MS,
@@ -12,7 +13,7 @@ import {
   spawnAndCollect,
   type ProviderProbeResult,
 } from "@t3tools/provider-core/server/snapshotProbe";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
@@ -23,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -30,7 +32,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpClient from "effect-acp/client";
 import type { SessionConfigOption } from "effect-acp/compat";
-import type { DshSettings } from "../settings.ts";
+import { DSH_DEFAULT_PROFILE, type DshSettings } from "../settings.ts";
 import {
   DSH_DEFAULT_MODEL_SLUG,
   DSH_DRIVER_KIND,
@@ -40,6 +42,7 @@ import {
   formatDshModelSlug,
   parseDshModelValue,
   resolveDshBinaryPath,
+  resolveDshHome,
   resolveDshLaunchArgs,
 } from "./acpSupport.ts";
 
@@ -150,6 +153,54 @@ function snapshot(
 
 const DSH_DISCOVERY_WARNING =
   "DSH is installed, but ACP model discovery failed. Check the ACP profile, sign in via `dsh`, or configure DEEPSEEK_API_KEY for this instance.";
+const DSH_OFFICIAL_AUTH_WARNING =
+  "DSH found only DeepSeek API models, but no usable API key for this instance. Sign in via `dsh` or configure DEEPSEEK_API_KEY in the provider instance environment.";
+const DSH_CREDENTIALS_FILE = ".credentials.yaml";
+const DSH_PATCH_FILE = "cordis.patch.yml";
+const readOfficialKey = Schema.decodeUnknownOption(
+  fromYaml(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      refs: Schema.optionalKey(
+        Schema.NullOr(
+          Schema.Struct({
+            DEEPSEEK_API_KEY: Schema.optionalKey(Schema.String),
+          }),
+        ),
+      ),
+    }),
+  ),
+);
+
+const hasDshOfficialCredential = Effect.fn("hasDshOfficialCredential")(function* (
+  sourceHome: string,
+  probeHome: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // ACP can list the static route before authenticating. DSH resolves the v1 store's
+  // refs before the launch environment and then falls back to dotenv. The store in
+  // the probe home points at the source, or is the migrated legacy copy DSH just loaded.
+  const stored = yield* fs.readFileString(path.join(probeHome, DSH_CREDENTIALS_FILE)).pipe(
+    Effect.option,
+    Effect.map(
+      (text) =>
+        Option.getOrUndefined(Option.flatMap(text, readOfficialKey))?.refs?.DEEPSEEK_API_KEY,
+    ),
+  );
+  const inherited = env.DEEPSEEK_API_KEY;
+  const key =
+    stored ||
+    inherited ||
+    (yield* fs.readFileString(path.join(sourceHome, ".env")).pipe(
+      Effect.map((text) => NodeUtil.parseEnv(text).DEEPSEEK_API_KEY),
+      Effect.orElseSucceed(() => undefined),
+    ));
+  // DSH requires a printable ASCII key with no internal spaces. No secret leaves this check.
+  return /^[\x21-\x7e]+$/.test(key?.trim() ?? "");
+});
+
 const disabled: ProviderProbeResult = {
   installed: false,
   version: null,
@@ -231,10 +282,7 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
   if (!settings.enabled) return snapshot(settings, checkedAt, disabled);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const sourceDshHome = path.resolve(
-    expandHomePath(processEnv.DSH_HOME || settings.dshHome || path.join(home, ".dsh"), home),
-  );
+  const sourceDshHome = yield* resolveDshHome(settings.dshHome, processEnv);
   const binary = yield* resolveDshBinaryPath(settings.binaryPath, processEnv);
   const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dsh-probe-" }).pipe(Effect.option);
   if (Option.isNone(tmp)) {
@@ -283,7 +331,7 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
   );
   const config = yield* Effect.gen(function* () {
     // session/new writes to sessions/. Only forward the configuration needed for discovery.
-    for (const name of [".credentials.yaml", "storages", "cordis.patch.yml"]) {
+    for (const name of [DSH_CREDENTIALS_FILE, "storages", DSH_PATCH_FILE]) {
       const source = path.join(sourceDshHome, name);
       if (yield* fs.exists(source)) yield* fs.symlink(source, path.join(tmpDshHome, name));
     }
@@ -292,7 +340,7 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
     Effect.timeoutOption(resolveProviderProbeTimeoutMs("dsh", 12_000, processEnv)),
     Effect.orElseSucceed(() => Option.none()),
   );
-  return snapshot(
+  const discovered = snapshot(
     settings,
     checkedAt,
     Option.isSome(config)
@@ -307,4 +355,26 @@ export const checkDshProviderStatus = Effect.fn("checkDshProviderStatus")(functi
     Option.getOrUndefined(config),
     Boolean(processEnv.DEEPSEEK_API_KEY?.trim()),
   );
+  if (discovered.status !== "ready") return discovered;
+  const concrete = discovered.models.filter(
+    ({ slug, isCustom }) => !isCustom && slug !== DSH_DEFAULT_MODEL_SLUG,
+  );
+  if (!concrete.every(({ slug }) => slug.startsWith("deepseek-official/"))) return discovered;
+  // Only diagnose the built-in route's default credential reference. Custom launch
+  // configuration can change that reference or even the credential store itself.
+  if (
+    (settings.profile || DSH_DEFAULT_PROFILE) !== DSH_DEFAULT_PROFILE ||
+    settings.extraArgs !== "" ||
+    (yield* fs.exists(path.join(tmpDshHome, DSH_PATCH_FILE)).pipe(Effect.orElseSucceed(() => true)))
+  ) {
+    return discovered;
+  }
+  return (yield* hasDshOfficialCredential(sourceDshHome, tmpDshHome, processEnv))
+    ? discovered
+    : {
+        ...discovered,
+        status: "warning" as const,
+        auth: { status: "unauthenticated" as const },
+        message: DSH_OFFICIAL_AUTH_WARNING,
+      };
 }, Effect.scoped);

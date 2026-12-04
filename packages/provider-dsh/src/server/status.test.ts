@@ -55,12 +55,18 @@ log({ args, home, links: [".credentials.yaml", "storages", "cordis.patch.yml", "
 const official = { name: "Official Flash", value: '["deepseek-official","deepseek-v4-flash"]' };
 const accountPro = { name: "DeepSeek-V4-Pro", value: '["deepseek-account","deepseek-v4-pro"]' };
 const accountFlash = { name: "DeepSeek-V4.1-Flash", value: '["deepseek-account","deepseek-flash"]' };
+const scenario = process.env.SCENARIO;
+const extraGroups = scenario === "custom" ? [
+  { group: "custom", name: "Custom", options: [{ name: "Work", value: '["custom","work"]' }] },
+] : scenario === "account" || scenario === "key" ? [
+  { group: "deepseek-account", name: "DeepSeek Account", options: [accountPro, accountFlash] },
+] : [];
 const session = {
   sessionId: "probe-only",
   configOptions: [
     { id: "model", name: "Model", category: "model", type: "select", currentValue: official.value, options: [
       { group: "deepseek-official", name: "Official", options: [official] },
-      { group: "deepseek-account", name: "DeepSeek Account", options: [accountPro, accountFlash] },
+      ...extraGroups,
     ] },
     { id: "reasoning_effort", name: "Reasoning effort", category: "thought_level", type: "select", currentValue: "", options: [
       { name: "Provider default", value: "" }, { name: "Low", value: "low" },
@@ -82,7 +88,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
   }
-  const result = method === "initialize" ? { protocolVersion: 1 } : method === "session/new" ? session : {};
+  const result = method === "initialize" ? {
+    protocolVersion: 1,
+    agentInfo: { name: "deepseek-harness-acp", version: "0.0.1" },
+    agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { close: {}, list: {}, resume: {} } },
+    authMethods: [],
+  } : method === "session/new" ? session : {};
   console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
 log({ eof: true });
@@ -175,4 +186,58 @@ it.live.each(["account", "key", "auth-failure", "malformed"])(
         expect(status.models.map(({ slug }) => slug)).toEqual(["default"]);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([
+  { scenario: "official-only", status: "warning" },
+  {
+    scenario: "wrong-stored-key",
+    status: "warning",
+    stored: "version: 1\nrefs: { OTHER_KEY: unrelated }\n",
+  },
+  {
+    scenario: "invalid-stored-key",
+    status: "warning",
+    stored: "version: 1\nrefs: { DEEPSEEK_API_KEY: 'invalid key' }\n",
+  },
+  {
+    scenario: "stored-key",
+    status: "ready",
+    stored: "version: 1\nrefs: { DEEPSEEK_API_KEY: fake-stored-key }\n",
+  },
+  { scenario: "env-key", status: "ready", key: "fake-environment-key" },
+  { scenario: "dotenv-key", status: "ready", dotenv: "DEEPSEEK_API_KEY=fake-dotenv-key\n" },
+  { scenario: "custom", status: "ready" },
+])("reports $status for a $scenario probe", ({ scenario, status, stored, key, dotenv }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    if (stored !== undefined) {
+      yield* fs.writeFileString(path.join(home, ".credentials.yaml"), stored, { mode: 0o600 });
+    }
+    if (dotenv !== undefined) yield* fs.writeFileString(path.join(home, ".env"), dotenv);
+    const binaryPath = writeFakeCli({
+      directory: home,
+      name: "dsh",
+      source: probeAgent,
+      env: { PROBE_LOG: path.join(home, "wire.jsonl"), SCENARIO: scenario },
+    });
+    const host = yield* HostProcess.Environment;
+    const result = yield* checkDshProviderStatus(decode({ binaryPath }), {
+      PATH: host.PATH ?? host.Path,
+      DSH_HOME: home,
+      DEEPSEEK_API_KEY: key,
+    });
+    expect(result.status).toBe(status);
+    expect(result.models.map(({ slug }) => slug)).toEqual([
+      "default",
+      "deepseek-official/deepseek-v4-flash",
+      ...(scenario === "custom" ? ["custom/work"] : []),
+    ]);
+    if (status === "warning") {
+      expect(result.auth.status).toBe("unauthenticated");
+      expect(result.message).toContain("Sign in via `dsh` or configure DEEPSEEK_API_KEY");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

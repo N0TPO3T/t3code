@@ -13,6 +13,7 @@ import {
   mergeDshInstanceEnvironment,
   parseDshModelValue,
   resolveDshBinaryPath,
+  resolveDshHome,
   resolveDshLaunchArgs,
   resolveDshModelConfigValue,
 } from "./acpSupport.ts";
@@ -42,7 +43,7 @@ it.effect(
                 { name: "DEEPSEEK_API_KEY", value: "instance-only", sensitive: true },
               ],
           host,
-        ).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+        );
       expect(yield* merge("")).toEqual({
         PATH: "system-bin",
         DSH_HOME: "host-dsh",
@@ -50,11 +51,12 @@ it.effect(
         HTTPS_PROXY: "https://proxy.example",
         LC_ALL: "C",
       });
-      expect((yield* merge("~/dsh-settings")).DSH_HOME).toBe(path.join(home, "dsh-settings"));
-      expect(yield* merge("~/dsh-settings", "~/dsh-instance")).toMatchObject({
-        DSH_HOME: path.join(home, "dsh-instance"),
-        DEEPSEEK_API_KEY: "instance-only",
-      });
+      const resolve = (env: NodeJS.ProcessEnv) =>
+        resolveDshHome("", env).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+      expect(yield* resolve(yield* merge("~/dsh-settings"))).toBe(path.join(home, "dsh-settings"));
+      const overridden = yield* merge("~/dsh-settings", "~/dsh-instance");
+      expect(overridden.DEEPSEEK_API_KEY).toBe("instance-only");
+      expect(yield* resolve(overridden)).toBe(path.join(home, "dsh-instance"));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -140,7 +142,7 @@ it.effect(
         options: values.map((value) => ({ value, name: value || "Default" })),
       });
       const runtime = {
-        getConfigOptions: Effect.succeed([modelOption, effort("high", ["high"])]),
+        getConfigOptions: Effect.succeed([modelOption, effort("high", ["high", "off"])]),
         setConfigOption: (id: string, value: string | boolean) =>
           Effect.sync(() => {
             writes.push([id, value]);
@@ -171,8 +173,17 @@ it.effect(
         ["reasoning_effort", ""],
       ]);
       writes.length = 0;
+      for (const model of ["removed/fast", "fast"]) {
+        expect(yield* Effect.flip(apply(model, "off"))).toMatchObject({
+          code: -32602,
+          errorMessage: expect.stringContaining(model),
+        });
+      }
+      expect(writes).toEqual([]);
       yield* apply("mock/base", "low");
       yield* apply("default", "high");
       expect(writes).toEqual([]);
+      yield* apply("default", "off");
+      expect(writes).toEqual([["reasoning_effort", "off"]]);
     }),
 );

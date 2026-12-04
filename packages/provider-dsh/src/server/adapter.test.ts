@@ -49,7 +49,7 @@ const select = (id, category, currentValue, values) => ({
   options: values.map((value) => ({ value, name: value })),
 });
 const configOptions = () => [
-  select("model", "model", model, [base, fast]),
+  select("model", "model", model, [base, fast, '["other","fast"]']),
   select("reasoning_effort", "thought_level", effort, model === base ? ["high"] : ["high", "low"]),
 ];
 log(process.argv.slice(2));
@@ -65,6 +65,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (params.configId === "reasoning_effort") effort = params.value;
     wire({ id, result: { configOptions: configOptions() } });
   } else if (method === "session/prompt") {
+    log({ method });
     prompt = id;
     wire({ id: "permit", method: "session/request_permission", params: {
       sessionId: "dsh-session",
@@ -165,7 +166,15 @@ it.live.each(["approval-required", "full-access"] as const)("runs a DSH turn in 
         runtimePolicy,
       });
 
-    yield* turn(1, "hello");
+    for (const [ordinal, model] of [
+      [1, "removed/fast"],
+      [2, "fast"],
+    ] as const) {
+      expect(
+        yield* Effect.flip(turn(ordinal, "must not be submitted", { ...modelSelection, model })),
+      ).toMatchObject({ _tag: "ProviderAdapterTurnStartError", refusedBeforePrompt: true });
+    }
+    yield* turn(3, "hello");
     let prompts = 0;
     const events = yield* session.events.pipe(
       Stream.tap((event) => {
@@ -200,6 +209,7 @@ it.live.each(["approval-required", "full-access"] as const)("runs a DSH turn in 
       mode === "full-access"
         ? { method: "session/resume", sessionId: "dsh-session" }
         : { method: "session/new" },
+      { method: "session/prompt" },
       { outcome: "selected", optionId: mode === "full-access" ? "allow-once" : "reject-once" },
     ]);
   }).pipe(Effect.provide(services)),

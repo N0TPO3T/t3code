@@ -23,6 +23,7 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import type { SessionConfigOption } from "effect-acp/compat";
+import * as AcpErrors from "effect-acp/errors";
 import { DSH_DEFAULT_PROFILE, type DshSettings } from "../settings.ts";
 
 export const DSH_DRIVER_KIND = ProviderDriverKind.make("dsh");
@@ -170,15 +171,34 @@ export const mergeDshInstanceEnvironment = Effect.fn("mergeDshInstanceEnvironmen
       key.startsWith("LC_") ||
       key.startsWith("XDG_")
     ) {
-      operationalHostEnv[key === "DSH_HOME" ? key : name] = value;
+      operationalHostEnv[
+        key === "DSH_HOME" || key === "HOME" || key === "USERPROFILE" ? key : name
+      ] = value;
     }
   }
   if (dshHome !== "") operationalHostEnv.DSH_HOME = dshHome;
-  const merged = yield* mergeProviderInstanceEnvironment(instanceEnvironment, operationalHostEnv);
-  if (merged.DSH_HOME) {
-    merged.DSH_HOME = expandHomePath(merged.DSH_HOME, yield* HostProcess.HomeDirectory);
-  }
-  return merged;
+  return yield* mergeProviderInstanceEnvironment(instanceEnvironment, operationalHostEnv);
+});
+
+export const resolveDshHome = Effect.fn("resolveDshHome")(function* (
+  settingsHome: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const cwd = yield* HostProcess.WorkingDirectory;
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const home = path.resolve(
+    cwd,
+    environment.HOME ||
+      (windows ? environment.USERPROFILE : undefined) ||
+      (yield* HostProcess.HomeDirectory),
+  );
+  // An explicitly empty environment override clears the setting. Anchor relative homes
+  // to the server cwd before launching in a project so discovery sees the same store.
+  const configured = (environment.DSH_HOME ?? settingsHome).trim();
+  return configured === ""
+    ? path.join(home, ".dsh")
+    : path.resolve(cwd, expandHomePath(configured, home));
 });
 
 export const resolveDshBinaryPath = Effect.fn("resolveDshBinaryPath")(function* (
@@ -258,7 +278,8 @@ export function resolveDshModelConfigValue(
       alias = value;
     }
   }
-  if (!ambiguous && alias !== null) return alias;
+  if (ambiguous) return null;
+  if (alias !== null) return alias;
   return customModelSet?.has(slug) === true ? modelTuple : null;
 }
 
@@ -277,6 +298,11 @@ export const applyDshModelSelection = Effect.fn("applyDshModelSelection")(functi
 ) {
   let options = yield* runtime.getConfigOptions;
   const value = resolveDshModelConfigValue(modelSelection.model, options, customModelSet);
+  if (value === null && modelSelection.model !== DSH_DEFAULT_MODEL_SLUG) {
+    return yield* AcpErrors.AcpRequestError.invalidParams(
+      `DSH model "${modelSelection.model}" is unavailable or ambiguous. Select an advertised provider/model.`,
+    );
+  }
   const current = options.find(({ id }) => id === DSH_MODEL_CONFIG_ID);
   if (value !== null && value !== current?.currentValue) {
     const updated = yield* runtime.setConfigOption(DSH_MODEL_CONFIG_ID, value, {
@@ -318,10 +344,14 @@ export const dshPermissionDisposition: NonNullable<AcpAdapterV2Flavor["permissio
 
 export const makeDshAcpRuntime = Effect.fn("makeDshAcpRuntime")(function* (
   { runtimePolicy: _runtimePolicy, processEnvironment, ...input }: AcpAdapterV2RuntimeInput,
-  settings: Pick<DshSettings, "binaryPath" | "profile" | "extraArgs">,
+  settings: Pick<DshSettings, "binaryPath" | "profile" | "extraArgs" | "dshHome">,
   environment: NodeJS.ProcessEnv,
 ) {
-  const env = { ...environment, ...processEnvironment };
+  const env = {
+    ...environment,
+    ...processEnvironment,
+    DSH_HOME: yield* resolveDshHome(settings.dshHome, environment),
+  };
   const command = yield* resolveDshBinaryPath(settings.binaryPath, env);
   return yield* AcpSessionRuntime.make({
     ...input,

@@ -1,8 +1,8 @@
 # Syncing the native DSH provider
 
-DSH runs `dsh --profile acp` by default. T3 looks for `dsh` on `PATH` and in common user bin directories, including `~/.local/bin`. Sign in using `dsh` or set `DEEPSEEK_API_KEY` in the provider instance environment. Instances inherit operational host variables and `DSH_HOME`, not ambient provider API keys. An explicit instance environment value overrides the DSH home setting.
+DSH runs `dsh --profile acp` by default. T3 looks for `dsh` on `PATH` and in common user bin directories, including `~/.local/bin`. Sign in using `dsh` or set `DEEPSEEK_API_KEY` in the provider instance environment. Instances inherit operational host variables and `DSH_HOME`, not ambient provider API keys. An explicit instance `DSH_HOME` overrides the setting; a blank value uses `.dsh` under the instance's `HOME`. Relative DSH paths are anchored to the server's working directory for both discovery and sessions.
 
-Model IDs are `provider/model` in T3 and JSON tuples in ACP. Startup prefers the DeepSeek Account catalog when it is available and the instance does not set `DEEPSEEK_API_KEY`; the `default` alias keeps the active ACP model. Reasoning choices come from ACP and are rechecked after a model change. Native sessions resume with `session/resume`, not `session/load`.
+Model IDs are `provider/model` in T3 and JSON tuples in ACP. Startup prefers the DeepSeek Account catalog when it is available and the instance does not set `DEEPSEEK_API_KEY`; the `default` alias keeps the active ACP model. A concrete model that is no longer available or does not identify a unique route is rejected instead of falling back to the active model. Reasoning choices come from ACP and are rechecked after a model change. Native sessions resume with `session/resume`, not `session/load`.
 
 ## Fork boundary
 
