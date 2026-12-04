@@ -5980,6 +5980,7 @@
   "5fc39e81d8249875": "환경",
   "a20baba0c6f9c47f": "환경 연결",
   "5480cdeb9795f7a1": "프로젝트를 추가할 수 있는 연결된 환경이 없습니다",
+  "67d06e85c487e41e": "Open Git panel",
   "abd95723403df0ca": [["project"], "에서 새 스레드"],
   "7ad1ff3a368cfe88": "다음에서 새 스레드...",
   "571ffaa4bc0b1432": "프로젝트 없이 새 스레드",
@@ -6982,12 +6983,14 @@
   "0391227db64b87f9": "터미널은 프로젝트 스레드에서만 사용할 수 있습니다.",
   "102c7f0fb471514a": "파일은 프로젝트가 열려 있을 때만 사용할 수 있습니다.",
   "f50dec606ae09c8d": "변경 사항은 Git 저장소의 서버 스레드에서만 사용할 수 있습니다.",
+  "3006e60dcd56bc5e": "Git is only available when a workspace is open.",
   "8bd90cda18ebade3": "이 스레드의 브랜치에 아직 풀 리퀘스트가 없습니다.",
   "a6eca6c52b605d23": "이 스레드에 연결된 항목이 없습니다.",
   "7c0ef22b4d86d3b2": "기기는 스레드에서만 사용할 수 있습니다.",
   "55c60f20f43cc38d": "데스크톱 앱에서만 사용할 수 있습니다.",
   "867cd06c54968cc5": "프로젝트가 열려 있을 때 사용할 수 있습니다.",
   "087a6522627d7159": "Git 저장소에서 사용할 수 있습니다.",
+  "c2c6a5775cf1d233": "Available when a workspace is open.",
   "73b40c54f292b3df": "이 브랜치에 아직 풀 리퀘스트가 없습니다.",
   "e5fd2e5bc474f6f6": "연결된 항목이 없습니다.",
   "386a6a7a91f8971f": "스레드에서 사용할 수 있습니다.",
@@ -6998,6 +7001,7 @@
   "e656320ba55dca04": "터미널",
   "e80ac53c256085a3": "파일",
   "40fbe6a49d8e0c2b": "변경 사항",
+  "c367eebfba5f8a58": "Git",
   "3b14d39c5094189f": "연결된 항목",
   "1764defd1d3b1deb": "기기",
   "c3117cc485d775d5": "iOS 시뮬레이터나 Android 에뮬레이터를 봅니다.",
@@ -8204,6 +8208,7 @@
   "de1be67854b45646": "잘못된 단축키입니다.",
   "d8c1d99f74954d77": "선택된 환경이 없습니다.",
   "68a71b09cb86bb87": "이 연결로는 리소스 모니터를 다시 시작할 수 없습니다.",
+  "2eaa401206c5de3f": ["Source control request failed (HTTP ", ["status"], ")."],
   "1a7617a039b685ae": ["터미널 \"", ["label"], "\"을(를) 닫을까요?"],
   "6d38a02add68cecc": "실행 중인 프로세스가 중지되고 기록이 지워집니다.",
   "856b41668d12d886": [
@@ -9332,6 +9337,7 @@
   "767a05d136c8f38e": ["터미널 서랍 전환(", ["shortcut"], ")"],
   "9d058a18b3bf4322": "터미널 서랍 전환",
   "69605e01d600b453": "터미널 서랍을 사용할 수 없습니다",
+  "b6d5c28c44353ad7": "Toggle Git panel",
   "c8931991393ed6ef": ["오른쪽 패널 전환(", ["shortcut"], ")"],
   "b2ee4206eda4da66": "오른쪽 패널 전환",
   "43d344f85cc9b2ba": "오른쪽 패널을 사용할 수 없습니다",
@@ -14451,6 +14457,115 @@
     ]
   ],
   "095a31bac63ac346": "스레드 풀 리퀘스트를 업데이트할 수 없습니다",
+  "223b42d96bbfbadd": "No branch",
+  "71b01fa07c619702": ["Git branch: ", ["branch"]],
+  "695738611c26c314": "Git branches",
+  "8ba5fc15de9ef3be": "Search local and remote branches",
+  "9d5e2a29ce8ee826": "Search branches",
+  "c7dc5fc7033b8b8f": "브랜치",
+  "499f5e0160bec5ab": "Current branch",
+  "7b43c9e41d7bb5eb": "New branch name",
+  "27764ff500599ecc": "Initial branch",
+  "25047faeabbcb075": "Loading branches…",
+  "f365e8a3e144f3dc": "No matching branches.",
+  "67893b2e1c6917f8": "Create & switch branch",
+  "ceb05f35c1aa4eda": "Staged diff",
+  "b834a69248ca9c18": "Unstaged diff",
+  "a2c0f7caea6b87b2": "Close diff",
+  "83115e991277982c": "Unstage",
+  "5692b3d251f7d53a": "Stage",
+  "b95f021d9ee3ac33": "Loading diff…",
+  "a131fcf673983724": "Binary file. No text diff available.",
+  "0d044d4bfde74082": "No diff available.",
+  "7f2f55297e55ea52": "Diff preview truncated.",
+  "494988be1d534897": "Staged Changes",
+  "eb21ab4d12866b92": ["Unstage ", ["file"]],
+  "0981c3bcd326019b": ["Stage ", ["file"]],
+  "d0ff435966f41a76": ["Discard changes to ", ["file"]],
+  "2999c9ef0b07e06d": [
+    "Staged Changes (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "a75439c0aafae5aa": [
+    "Changes (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "ee23d151cd831a2a": "Unstage all",
+  "4dcc357f1cb86b94": "Stage all",
+  "c558f95969d099f0": "No staged changes.",
+  "4d14c78e245b9241": "No unstaged changes.",
+  "b715acfe5bea925f": "Git source control",
+  "e4aec03aa826389a": "Refresh Git status",
+  "ee97d9388a5da031": "Commit message",
+  "5284af79c2dba789": "Open a workspace to use Git.",
+  "58029106957407e2": "This session cannot read source control.",
+  "2b582c3f8b632216": "Connecting to the Git workspace…",
+  "2e424bf0d0b332e1": "Pull",
+  "e997516a93d245d7": "Push",
+  "089158a7348188f9": "Fetch",
+  "1b450565dda973c9": "Stage all & Commit",
+  "d5d859eb4907c1e6": [
+    "Commit (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "ed5f6d9ab5d008a9": "Stage all & Push",
+  "494bf329608fec91": "Commit & Push",
+  "2d1473bcf43bb429": [
+    "Created commit ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ", but push failed:",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
+  "f8999ad97605b733": [
+    "Created commit ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "."
+  ],
+  "a7408d1d323cf314": "Resolve merge conflicts before committing.",
+  "b3cf0ec4fb0164ac": "Read-only source control",
+  "0886b07520c6f04c": "This workspace is not a Git repository.",
+  "08b2ad6060b10226": "Loading Git status…",
+  "93b372da46154651": "Discard changes?",
+  "08adf603579beff2": [
+    "Permanently delete the untracked file ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "? This cannot be undone."
+  ],
+  "4c1433e88331a1ab": [
+    "Revert worktree changes to ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "? Staged changes will be kept."
+  ],
+  "97585565390197f6": "취소",
+  "943852980b647d20": "Could not complete the Git request.",
   "8ea93270a64cab1d": "프로젝트 내용 검색…",
   "3a69e037cacc240b": [["project"], "에서 파일 내용 검색"],
   "add8167a1410648f": "대/소문자 구분",
@@ -18921,7 +19036,6 @@
     },
     "에서 실행 꺼짐"
   ],
-  "97585565390197f6": "취소",
   "9d751177d2dfe094": "연결",
   "1be0173cb31a7f78": "사용",
   "55691ca2a2110600": "스레드 제목 및 기타 생성 텍스트",
@@ -19532,7 +19646,6 @@
   "16c4d5f3c37666d0": "새 워크트리를 원격에서 시작 기본값으로 재설정",
   "d013fecdabd3c75f": "기본적으로 새 워크트리를 원격에서 시작",
   "f679a90b37c71003": "생성",
-  "c7dc5fc7033b8b8f": "브랜치",
   "91cc78b8513ee55c": [["domains"], " 및 ", ["last"]],
   "ef7f1a8e77e6e07d": [
     [

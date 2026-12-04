@@ -6503,6 +6503,7 @@
   "5fc39e81d8249875": "Umgebungen",
   "a20baba0c6f9c47f": "Umgebung verbinden",
   "5480cdeb9795f7a1": "Keine verbundene Umgebung kann ein Projekt hinzufügen",
+  "67d06e85c487e41e": "Open Git panel",
   "abd95723403df0ca": ["Neuer Thread in ", ["project"]],
   "7ad1ff3a368cfe88": "Neuer Thread in...",
   "571ffaa4bc0b1432": "Neuer Thread ohne Projekt",
@@ -7513,12 +7514,14 @@
   "0391227db64b87f9": "Terminals sind nur aus einem Projekt-Thread verfügbar.",
   "102c7f0fb471514a": "Dateien sind nur verfügbar, wenn ein Projekt geöffnet ist.",
   "f50dec606ae09c8d": "Diffs sind nur für Server-Threads in Git-Repositorys verfügbar.",
+  "3006e60dcd56bc5e": "Git is only available when a workspace is open.",
   "8bd90cda18ebade3": "Der Branch dieses Threads hat noch keinen Pull Request.",
   "a6eca6c52b605d23": "Dieser Thread hat keine verknüpften Elemente.",
   "7c0ef22b4d86d3b2": "Geräte sind nur aus einem Thread verfügbar.",
   "55c60f20f43cc38d": "Nur in der Desktop-App verfügbar.",
   "867cd06c54968cc5": "Verfügbar, wenn ein Projekt geöffnet ist.",
   "087a6522627d7159": "Verfügbar für Git-Repositorys.",
+  "c2c6a5775cf1d233": "Available when a workspace is open.",
   "73b40c54f292b3df": "Noch kein Pull Request auf diesem Branch.",
   "e5fd2e5bc474f6f6": "Keine verknüpften Elemente verfügbar.",
   "386a6a7a91f8971f": "Aus einem Thread verfügbar.",
@@ -7529,6 +7532,7 @@
   "e656320ba55dca04": "Terminal",
   "e80ac53c256085a3": "Dateien",
   "40fbe6a49d8e0c2b": "Diff",
+  "c367eebfba5f8a58": "Git",
   "3b14d39c5094189f": "Verknüpfte Elemente",
   "1764defd1d3b1deb": "Gerät",
   "c3117cc485d775d5": "Einen iOS-Simulator oder Android-Emulator ansehen.",
@@ -8860,6 +8864,7 @@
   "de1be67854b45646": "Ungültiges Tastenkürzel.",
   "d8c1d99f74954d77": "Keine Umgebung ausgewählt.",
   "68a71b09cb86bb87": "Diese Verbindung kann den Ressourcenmonitor nicht neu starten.",
+  "2eaa401206c5de3f": ["Source control request failed (HTTP ", ["status"], ")."],
   "1a7617a039b685ae": ["Terminal „", ["label"], "“ schließen?"],
   "6d38a02add68cecc": "Dadurch wird der laufende Prozess gestoppt und sein Verlauf gelöscht.",
   "856b41668d12d886": [
@@ -10024,6 +10029,7 @@
   "767a05d136c8f38e": ["Terminalbereich umschalten (", ["shortcut"], ")"],
   "9d058a18b3bf4322": "Terminalbereich umschalten",
   "69605e01d600b453": "Terminalbereich ist nicht verfügbar",
+  "b6d5c28c44353ad7": "Toggle Git panel",
   "c8931991393ed6ef": ["Rechtes Panel umschalten (", ["shortcut"], ")"],
   "b2ee4206eda4da66": "Rechtes Panel umschalten",
   "43d344f85cc9b2ba": "Rechtes Panel ist nicht verfügbar",
@@ -15341,6 +15347,115 @@
     ]
   ],
   "095a31bac63ac346": "Der Pull Request des Threads kann nicht aktualisiert werden",
+  "223b42d96bbfbadd": "No branch",
+  "71b01fa07c619702": ["Git branch: ", ["branch"]],
+  "695738611c26c314": "Git branches",
+  "8ba5fc15de9ef3be": "Search local and remote branches",
+  "9d5e2a29ce8ee826": "Search branches",
+  "c7dc5fc7033b8b8f": "Branches",
+  "499f5e0160bec5ab": "Current branch",
+  "7b43c9e41d7bb5eb": "New branch name",
+  "27764ff500599ecc": "Initial branch",
+  "25047faeabbcb075": "Loading branches…",
+  "f365e8a3e144f3dc": "No matching branches.",
+  "67893b2e1c6917f8": "Create & switch branch",
+  "ceb05f35c1aa4eda": "Staged diff",
+  "b834a69248ca9c18": "Unstaged diff",
+  "a2c0f7caea6b87b2": "Close diff",
+  "83115e991277982c": "Unstage",
+  "5692b3d251f7d53a": "Stage",
+  "b95f021d9ee3ac33": "Loading diff…",
+  "a131fcf673983724": "Binary file. No text diff available.",
+  "0d044d4bfde74082": "No diff available.",
+  "7f2f55297e55ea52": "Diff preview truncated.",
+  "494988be1d534897": "Staged Changes",
+  "eb21ab4d12866b92": ["Unstage ", ["file"]],
+  "0981c3bcd326019b": ["Stage ", ["file"]],
+  "d0ff435966f41a76": ["Discard changes to ", ["file"]],
+  "2999c9ef0b07e06d": [
+    "Staged Changes (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "a75439c0aafae5aa": [
+    "Changes (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "ee23d151cd831a2a": "Unstage all",
+  "4dcc357f1cb86b94": "Stage all",
+  "c558f95969d099f0": "No staged changes.",
+  "4d14c78e245b9241": "No unstaged changes.",
+  "b715acfe5bea925f": "Git source control",
+  "e4aec03aa826389a": "Refresh Git status",
+  "ee97d9388a5da031": "Commit message",
+  "5284af79c2dba789": "Open a workspace to use Git.",
+  "58029106957407e2": "This session cannot read source control.",
+  "2b582c3f8b632216": "Connecting to the Git workspace…",
+  "2e424bf0d0b332e1": "Pull",
+  "e997516a93d245d7": "Push",
+  "089158a7348188f9": "Fetch",
+  "1b450565dda973c9": "Stage all & Commit",
+  "d5d859eb4907c1e6": [
+    "Commit (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "ed5f6d9ab5d008a9": "Stage all & Push",
+  "494bf329608fec91": "Commit & Push",
+  "2d1473bcf43bb429": [
+    "Created commit ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ", but push failed:",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
+  "f8999ad97605b733": [
+    "Created commit ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "."
+  ],
+  "a7408d1d323cf314": "Resolve merge conflicts before committing.",
+  "b3cf0ec4fb0164ac": "Read-only source control",
+  "0886b07520c6f04c": "This workspace is not a Git repository.",
+  "08b2ad6060b10226": "Loading Git status…",
+  "93b372da46154651": "Discard changes?",
+  "08adf603579beff2": [
+    "Permanently delete the untracked file ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "? This cannot be undone."
+  ],
+  "4c1433e88331a1ab": [
+    "Revert worktree changes to ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "? Staged changes will be kept."
+  ],
+  "97585565390197f6": "Verwerfen",
+  "943852980b647d20": "Could not complete the Git request.",
   "8ea93270a64cab1d": "Projektinhalte durchsuchen…",
   "3a69e037cacc240b": ["Dateiinhalte in ", ["project"], " durchsuchen"],
   "add8167a1410648f": "Groß-/Kleinschreibung beachten",
@@ -19956,7 +20071,6 @@
       }
     }
   ],
-  "97585565390197f6": "Verwerfen",
   "9d751177d2dfe094": "Verbinden",
   "1be0173cb31a7f78": "Verwenden",
   "55691ca2a2110600": "Thread-Titel und andere generierte Texte",
@@ -20584,7 +20698,6 @@
   "16c4d5f3c37666d0": "Neue Worktrees starten vom Remote auf Standard zurücksetzen",
   "d013fecdabd3c75f": "Neue Worktrees standardmäßig vom Remote starten",
   "f679a90b37c71003": "Erstellung",
-  "c7dc5fc7033b8b8f": "Branches",
   "91cc78b8513ee55c": [["domains"], " und ", ["last"]],
   "ef7f1a8e77e6e07d": [
     [

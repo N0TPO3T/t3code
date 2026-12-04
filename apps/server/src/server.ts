@@ -263,6 +263,7 @@ import {
 } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
 import * as DagLayer from "./dag/DagLayer.ts";
+import * as ScmLayer from "./scm/ScmLayer.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -940,6 +941,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,
+    ScmLayer.layer,
   ),
   McpHttpServer.layer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),

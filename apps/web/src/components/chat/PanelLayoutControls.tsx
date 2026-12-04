@@ -1,4 +1,5 @@
 import {
+  GitBranchIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SquareMenuIcon,
@@ -24,6 +25,10 @@ export interface PanelLayoutControlsProps {
   showThreadPanelControl?: boolean;
   showTerminalControl?: boolean;
   showRightPanelControl?: boolean;
+  showGitControl?: boolean;
+  gitAvailable?: boolean;
+  gitOpen?: boolean;
+  onToggleGit?: () => void;
   terminalAvailable: boolean;
   terminalOpen: boolean;
   terminalShortcutLabel: string | null;
@@ -44,6 +49,10 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   showThreadPanelControl = true,
   showTerminalControl = true,
   showRightPanelControl = true,
+  showGitControl = true,
+  gitAvailable = false,
+  gitOpen = false,
+  onToggleGit,
   terminalAvailable,
   terminalOpen,
   terminalShortcutLabel,
@@ -119,6 +128,24 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
             disabled={!terminalAvailable}
           >
             <PanelBottomIcon className="size-4" />
+          </Toggle>
+        </SharedTooltipTrigger>
+      ) : null}
+      {showGitControl && gitAvailable && onToggleGit ? (
+        <SharedTooltipTrigger
+          render={<span className="flex shrink-0" />}
+          label={gt`Toggle Git panel`}
+          side="bottom"
+        >
+          <Toggle
+            className="shrink-0 [-webkit-app-region:no-drag]"
+            pressed={gitOpen}
+            onPressedChange={onToggleGit}
+            aria-label={gt`Toggle Git panel`}
+            variant="ghost"
+            size="sm"
+          >
+            <GitBranchIcon className="size-4" />
           </Toggle>
         </SharedTooltipTrigger>
       ) : null}
@@ -211,7 +238,12 @@ export function ThreadPanelHeaderControl(props: PanelLayoutControlsProps) {
       )}
       data-workspace-titlebar-controls
     >
-      <PanelLayoutControls {...props} showTerminalControl={false} showRightPanelControl={false} />
+      <PanelLayoutControls
+        {...props}
+        showTerminalControl={false}
+        showRightPanelControl={false}
+        showGitControl={false}
+      />
     </div>
   );
 }

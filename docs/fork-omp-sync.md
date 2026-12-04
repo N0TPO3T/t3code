@@ -12,6 +12,8 @@ OMP instances inherit operational host variables such as `PATH`, `HOME`, and `PI
 
 The Web DAG workspace lives in `apps/web/src/components/dag/`, `apps/web/src/lib/dagClient.ts`, `apps/web/src/lib/dagClient.test.ts`, and `apps/web/src/routes/_chat.dag.tsx`. It uses the environment's authenticated HTTP session for both reads and live events; the sidebar and the DAG page share the same event stream.
 
+Native Git source control lives in `apps/server/src/scm/`, `apps/web/src/components/scm/`, `apps/web/src/lib/scmClient.ts`, and `apps/web/src/lib/scmClient.test.ts`. It exposes an authenticated Git panel for registered projects and thread worktrees, with a separate write scope for staging, discarding, committing, network operations, and branch changes. It shares T3's Git status and branch refreshes without changing upstream RPCs or persistence.
+
 Outside the isolated directories, the fork modifies:
 
 - `apps/mobile/assets/context-chip-icons/provider-omp.png`
@@ -28,7 +30,13 @@ Outside the isolated directories, the fork modifies:
 - `apps/server/src/server.ts`
 - `apps/server/src/settingsSecrets.ts`
 - `apps/web/package.json`
+- `apps/web/src/closedViewStore.ts`
+- `apps/web/src/components/ChatView.tsx`
 - `apps/web/src/components/CommandPalette.tsx`
+- `apps/web/src/components/RightPanelTabs.tsx`
+- `apps/web/src/components/chat/PanelLayoutControls.tsx`
+- `apps/web/src/components/chat/RightPanelSurfaceContent.tsx`
+- `apps/web/src/components/chat/useRightPanelActions.ts`
 - `apps/web/src/components/settings/CustomModelEditor.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx`
 - `apps/web/src/components/settings/ProviderModelsSection.tsx`
@@ -36,6 +44,7 @@ Outside the isolated directories, the fork modifies:
 - `apps/web/src/components/settings/customModelEditor.logic.ts`
 - `apps/web/src/components/settings/settingsSearch.ts`
 - `apps/web/src/components/sidebar/SidebarChrome.tsx`
+- `apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx`
 - `apps/web/src/components/sidebar/mainAppLocation.ts`
 - `apps/web/src/i18n/translations/de.json`
 - `apps/web/src/i18n/translations/en.json`
@@ -49,7 +58,9 @@ Outside the isolated directories, the fork modifies:
 - `apps/web/src/i18n/translations/sv.json`
 - `apps/web/src/i18n/translations/zh.json`
 - `apps/web/src/providerModels.ts`
+- `apps/web/src/rightPanelStore.ts`
 - `apps/web/src/routeTree.gen.ts`
+- `apps/web/tsconfig.json`
 - `docs/fork-omp-sync.md`
 - `packages/client-runtime/package.json`
 - `packages/client-runtime/src/authorization/index.ts`
@@ -67,6 +78,7 @@ From the repository root with a clean worktree and the `upstream` remote configu
 ```sh
 git fetch upstream
 old_omp=$(git rev-parse feat/omp-provider)
+old_dag=$(git rev-parse feat/dag-orchestration)
 git checkout feat/omp-provider
 git rebase upstream/main
 ```
@@ -77,6 +89,12 @@ Keep the DAG HTTP, reactor, and MCP hooks in the server composition layer. Rebas
 
 ```sh
 git rebase --onto feat/omp-provider "$old_omp" feat/dag-orchestration
+```
+
+Rebase the Git panel after rebasing the DAG branch. Keep the SCM HTTP hook and the Web tab, title-bar, launcher, and project branch badge hooks; do not modify the upstream Git workflow, RPC contracts, DAG extension, or persistence:
+
+```sh
+git rebase --onto feat/dag-orchestration "$old_dag" feat/git-scm-panel
 ```
 
 After resolving manifests, regenerate the lockfile and mobile icon:
@@ -122,6 +140,19 @@ git diff --exit-code feat/omp-provider -- apps/server/src/persistence/Migrations
 ```
 
 In isolated T3 state, check that an OMP worker can ask and resume after a reply, and that a gate blocks its dependent until approved. The default shared workspace creates no worktree.
+
+On `feat/git-scm-panel`, run the SCM and existing panel regressions:
+
+```sh
+. "$HOME/.config/vite-plus/env"
+vp test run apps/server/src/scm/ScmService.test.ts
+vp test run apps/web/src/lib/scmClient.test.ts
+vp test run --project '*browser*' apps/web/src/components/scm/GitScmPanel.browser.test.tsx apps/web/src/components/RightPanelTabs.browser.test.tsx
+vp run --no-cache --filter t3 --filter @t3tools/web typecheck
+vp run --filter @t3tools/web build
+```
+
+Run the DAG and repository quality gates above too. Compare the outside-path inventory with `git diff --name-only main`, excluding the isolated OMP, DAG and SCM paths listed under Fork boundary. The SCM tests use temporary repositories and bare remotes, not existing workspaces.
 
 OMP 19.3.0 advertised HTTP MCP and called `delegate_task` through T3's authenticated streamable HTTP endpoint in an isolated adapter smoke. Keep HTTP enabled; the shared ACP runtime negotiates the transport. The smoke verified the tool transport and handler, not child orchestration.
 

@@ -71,6 +71,7 @@ import {
   CornerLeftUpIcon,
   FileSearchIcon,
   FolderGit2Icon,
+  GitBranchIcon,
   FolderIcon,
   FolderPlusIcon,
   MessageSquareDashedIcon,
@@ -1461,6 +1462,19 @@ function OpenCommandPaletteDialog(props: {
   };
 
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+
+  if (previewPanelThreadRef !== null && currentProjectCwd !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:open-git-panel",
+      searchTerms: ["git", "source control", "branch", "stage", "commit"],
+      title: gt`Open Git panel`,
+      icon: <GitBranchIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        useRightPanelStore.getState().openGit(previewPanelThreadRef);
+      },
+    });
+  }
 
   if (projects.length > 0) {
     const activeProjectTitle =

@@ -33,6 +33,7 @@ const PreviewPanel = lazy(() =>
   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
 );
 const DiffPanel = lazy(() => import("../DiffPanel"));
+const GitScmPanel = lazy(() => import("../scm/GitScmPanel"));
 const DevicePanel = lazy(() =>
   import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
@@ -72,6 +73,7 @@ export function RightPanelSurfaceContent(props: {
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly configuredPreviewUrls: ReadonlyArray<string>;
+  readonly gitCwd: string | null;
   readonly workspaceMutationId: string | null;
   /** What the diff is read under, as the Changes totals are; see `useWorkspaceRevision`. */
   readonly workspaceRevision: string | null;
@@ -122,6 +124,18 @@ export function RightPanelSurfaceContent(props: {
             composerDraftTarget={props.composerDraftTarget}
             workspaceMutationId={props.workspaceRevision}
             visible={visible}
+          />
+        </Suspense>
+      );
+    case "git":
+      return (
+        <Suspense fallback={null}>
+          <GitScmPanel
+            key={scopedThreadKey(threadRef)}
+            environmentId={props.environmentId}
+            cwd={props.gitCwd}
+            workspaceRevision={props.workspaceRevision}
+            workspaceMutationId={props.workspaceMutationId}
           />
         </Suspense>
       );
