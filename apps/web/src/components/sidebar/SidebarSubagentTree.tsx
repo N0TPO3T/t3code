@@ -67,7 +67,7 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
     if (props.activeThreadKey !== parentKey) await props.navigate(props.parent);
     useRightPanelStore.getState().openThread(props.parent, id);
   };
-  const panelLabel = gt`Open in right split`;
+  const panelLabel = gt`Open in right panel`;
   const showLabel = gt`Restore subagent`;
   const hideLabel = gt`Hide now`;
   return (

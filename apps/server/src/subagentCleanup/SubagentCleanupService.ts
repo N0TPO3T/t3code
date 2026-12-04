@@ -1,4 +1,5 @@
 import { CommandId, type OrchestrationV2ThreadShell, type ThreadId } from "@t3tools/contracts";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import type { DagRunSnapshot, DagTask } from "@t3tools/dag-orchestration/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -7,24 +8,34 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { DagService } from "../dag/DagService.ts";
-import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
+import { threadHasQueuedTurnStart } from "../orchestration-v2/ThreadSettlementService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   SubagentConflict,
   SubagentNotFound,
   type SidebarSubagentEntry,
-  type SidebarSubagents,
+  SidebarSubagents,
 } from "./SubagentCleanupContracts.ts";
 import { SubagentCleanupStore, type ThreadState } from "./SubagentCleanupStore.ts";
+import { SubagentDeleteGuard } from "./SubagentDeleteGuard.ts";
 
+const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(SidebarSubagents));
 const VIEW_WINDOW_MS = 45_000;
 const workingRunStatuses = ["queued", "preparing", "starting", "running", "waiting"] as const;
 const workingStatuses: ReadonlySet<string> = new Set(workingRunStatuses);
+type CleanupSettings = Pick<
+  ServerSettings,
+  "subagentAutoCleanupMinutes" | "subagentAutoDeleteDagWorkers"
+>;
+const sameSettings = (left: CleanupSettings, right: CleanupSettings) =>
+  left.subagentAutoCleanupMinutes === right.subagentAutoCleanupMinutes &&
+  left.subagentAutoDeleteDagWorkers === right.subagentAutoDeleteDagWorkers;
 const workingRecordsFilter = {
   runStatuses: workingRunStatuses,
   runtimeRequestStatuses: ["pending"],
@@ -176,15 +187,45 @@ const make = Effect.gen(function* () {
   const dag = yield* DagService;
   const settings = yield* ServerSettingsService;
   const sessions = yield* ProviderSessionManagerV2;
-  const orchestrator = yield* OrchestratorV2;
+  const guard = yield* SubagentDeleteGuard;
   const random = yield* SecureRandom.SecureRandom;
   const store = yield* SubagentCleanupStore;
   const semaphore = yield* Semaphore.make(1);
   const events = yield* PubSub.sliding<{ readonly type: "changed" }>(1);
+  const settingsChanges = yield* settings.subscribeChanges;
+  let configured: CleanupSettings = yield* settings.getSettings;
+  let revision = 0;
+  let cleanupChange = { at: -Infinity, revision: 0 };
+  let deleteChange = { at: yield* Clock.currentTimeMillis, revision: 0 };
+  const armRevisions = new WeakMap<ThreadState, number>();
+  const settingsUpdates = yield* Semaphore.make(1);
+  const onSettingsChanged = (next: CleanupSettings) =>
+    settingsUpdates.withPermits(1)(
+      Effect.gen(function* () {
+        const timestamp = yield* Clock.currentTimeMillis;
+        if (sameSettings(configured, next)) return false;
+        revision += 1;
+        if (configured.subagentAutoCleanupMinutes !== next.subagentAutoCleanupMinutes)
+          cleanupChange = { at: timestamp, revision };
+        if (configured.subagentAutoDeleteDagWorkers !== next.subagentAutoDeleteDagWorkers)
+          deleteChange = { at: timestamp, revision };
+        configured = next;
+        // The sweeper compares each arming against both the transition and its timestamp.
+        return true;
+      }),
+    );
   let state = new Map(Object.entries(store.initial));
   let known = new Set<ThreadId>();
   const viewing = new Map<ThreadId, number>();
-  const changed = PubSub.publish(events, { type: "changed" } as const);
+  let snapshotSignature: string | undefined;
+  const publishSnapshot = Effect.fn("SubagentCleanup.publishSnapshot")(function* (
+    snapshot: SidebarSubagents,
+  ) {
+    const signature = yield* encodeSnapshot(snapshot).pipe(Effect.orDie);
+    if (signature === snapshotSignature) return;
+    snapshotSignature = signature;
+    yield* PubSub.publish(events, { type: "changed" } as const);
+  });
   const save = (next: Map<string, ThreadState>) =>
     store.save(Object.fromEntries(next)).pipe(
       Effect.tap(() =>
@@ -200,6 +241,10 @@ const make = Effect.gen(function* () {
       Effect.map(({ runs, runtimeRequests }) => runs.length > 0 || runtimeRequests.length > 0),
       Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(true) }),
     );
+  const hasWork = (child: Child, nowMs: number) =>
+    active(child) || threadHasQueuedTurnStart(child.shell, nowMs)
+      ? Effect.succeed(true)
+      : hasLiveWork(child.shell.id);
 
   const loadIndex = Effect.gen(function* () {
     const shellSnapshot = yield* projections.getShellSnapshot();
@@ -266,11 +311,13 @@ const make = Effect.gen(function* () {
       shell.lineage.relationshipToParent !== "subagent"
     )
       return null;
+    const now = yield* Clock.currentTimeMillis;
     if (
       active(current) ||
+      threadHasQueuedTurnStart(shell, now) ||
       current.isParent ||
       shell.pinnedAt != null ||
-      (auto && viewed(id, yield* Clock.currentTimeMillis)) ||
+      (auto && viewed(id, now)) ||
       activity(current) !== activity(child)
     )
       return null;
@@ -289,7 +336,11 @@ const make = Effect.gen(function* () {
       );
   });
 
-  const cleanup = Effect.fnUntraced(function* (child: Child, mode: "dismiss" | "hide" | "delete") {
+  const cleanup = Effect.fnUntraced(function* (
+    child: Child,
+    mode: "dismiss" | "hide" | "delete",
+    expectedRevision = revision,
+  ) {
     const id = child.shell.id;
     const auto = mode !== "dismiss";
     if (state.get(id)?.keepOpen) return false;
@@ -315,49 +366,59 @@ const make = Effect.gen(function* () {
       });
       if (mode === "delete" && !released && (yield* sessions.isLive(session.id))) return false;
     }
-    if (
-      mode === "delete" &&
-      (records.thread.lineage.relationshipToParent === "subagent" ||
-        records.thread.lineage.sideChat)
-    )
-      return false;
-    // Recheck ownership: thread.delete cascades to side chats and subagents.
-    if (
-      (yield* projections.listLiveNestedThreads(id)).some(
-        (nested) => nested.parentThreadId === id,
-      ) ||
-      (yield* dag.listRuns()).some((run) => run.coordinatorThreadId === id)
-    )
-      return false;
-    if (auto) {
-      const currentSettings = yield* settings.getSettings;
+    // Settings materialization may read disk/secrets. Do not do that with the dispatch lock held.
+    if (auto && !sameSettings(yield* settings.getSettings, configured)) return false;
+    const verify = Effect.gen(function* () {
+      // Deleting a parent can cascade. These are local projection reads; provider
+      // teardown above deliberately happens outside the command lock.
       if (
-        currentSettings.subagentAutoCleanupMinutes === null ||
-        (mode === "delete" && !currentSettings.subagentAutoDeleteDagWorkers)
+        (yield* projections.listLiveNestedThreads(id)).some(
+          (nested) => nested.parentThreadId === id,
+        ) ||
+        (yield* dag.listRuns()).some((run) => run.coordinatorThreadId === id)
       )
         return false;
-    }
-    const current = yield* recheck(child, auto);
-    if (current === null || (auto && viewed(id, yield* Clock.currentTimeMillis))) return false;
-    if (
-      mode === "delete" &&
-      (current.thread.lineage.relationshipToParent === "subagent" ||
-        current.thread.lineage.sideChat)
-    )
-      return false;
-    if (mode === "delete") {
-      yield* orchestrator.dispatch({
-        type: "thread.delete",
-        threadId: id,
-        commandId: CommandId.make(yield* random.uuidV4()),
-      });
-    }
-    return true;
+      const current = yield* recheck(child, auto);
+      if (current === null) return false;
+      if (mode === "delete") {
+        if (
+          current.thread.lineage.relationshipToParent === "subagent" ||
+          current.thread.lineage.sideChat
+        )
+          return false;
+        for (const session of current.providerSessions) {
+          if (
+            (yield* sessions.isLive(session.id)) ||
+            (yield* sessions.otherWorkingThreads({ providerSessionId: session.id, threadId: id }))
+              .length > 0
+          )
+            return false;
+        }
+      }
+      if (
+        auto &&
+        (configured.subagentAutoCleanupMinutes === null ||
+          revision !== expectedRevision ||
+          (mode === "delete" && !configured.subagentAutoDeleteDagWorkers))
+      )
+        return false;
+      return !state.get(id)?.keepOpen && (!auto || !viewed(id, yield* Clock.currentTimeMillis));
+    });
+    if (mode !== "delete") return yield* verify;
+    const commandId = CommandId.make(yield* random.uuidV4());
+    return yield* guard.runGuardedDelete(
+      { type: "thread.delete", threadId: id, commandId },
+      verify,
+    );
   });
 
   const sweep = semaphore.withPermits(1)(
     Effect.gen(function* () {
-      const settingsNow = yield* settings.getSettings;
+      const settingsNow = configured;
+      const sweepRevision = revision;
+      const cleanupEpoch = cleanupChange;
+      const deleteEpoch =
+        deleteChange.revision >= cleanupEpoch.revision ? deleteChange : cleanupEpoch;
       const delay =
         settingsNow.subagentAutoCleanupMinutes === null
           ? null
@@ -375,10 +436,7 @@ const make = Effect.gen(function* () {
           settingsNow.subagentAutoDeleteDagWorkers &&
           child.shell.lineage.relationshipToParent !== "subagent" &&
           !child.shell.lineage.sideChat;
-        // Some queued or silent runs and runtime requests are deliberately not represented in the shell.
-        const working =
-          active(child) ||
-          ((row.sidebarHiddenAt === null || deleteWorker) && (yield* hasLiveWork(id)));
+        const working = yield* hasWork(child, now);
         const changedActivity = row.activity !== activity(child);
         if (working || changedActivity || child.shell.pinnedAt != null) {
           if (
@@ -402,27 +460,43 @@ const make = Effect.gen(function* () {
           if (row.cleanupDueAt !== null || row.armedForDelete)
             row = { ...row, cleanupDueAt: null, armedForDelete: false };
         } else {
+          const epoch = deleteWorker ? deleteEpoch : cleanupEpoch;
+          const armRevision = armRevisions.get(row);
+          const staleDeadline =
+            row.cleanupDueAt !== null &&
+            ((armRevision !== undefined && armRevision < epoch.revision) ||
+              row.cleanupDueAt - (row.delayMs ?? delay) < epoch.at ||
+              (armRevision === undefined && deleteWorker));
           if (
             row.cleanupDueAt === null ||
             row.armedForDelete !== deleteWorker ||
+            staleDeadline ||
             row.delayMs !== delay
           ) {
             const settled = Date.parse(settledAt(child) ?? "");
             const base =
-              before === undefined && Number.isFinite(settled)
-                ? deleteWorker
-                  ? Math.max(now, settled)
-                  : settled
-                : now;
+              staleDeadline &&
+              row.armedForDelete === deleteWorker &&
+              Number.isFinite(epoch.at) &&
+              (armRevision !== undefined || !deleteWorker)
+                ? Math.max(epoch.at, Number.isFinite(settled) ? settled : -Infinity)
+                : before === undefined && !deleteWorker && Number.isFinite(settled)
+                  ? Math.max(settled, cleanupEpoch.at)
+                  : Math.max(now, deleteWorker && Number.isFinite(settled) ? settled : -Infinity);
             row = {
               ...row,
               cleanupDueAt: base + delay,
               armedForDelete: deleteWorker,
               delayMs: delay,
             };
+            armRevisions.set(row, sweepRevision);
           }
           if (row.cleanupDueAt !== null && row.cleanupDueAt <= now) {
-            const done = yield* cleanup(child, deleteWorker ? "delete" : "hide").pipe(
+            const done = yield* cleanup(
+              child,
+              deleteWorker ? "delete" : "hide",
+              sweepRevision,
+            ).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Subagent cleanup failed", { threadId: id, cause }).pipe(
                   Effect.as(false),
@@ -431,6 +505,7 @@ const make = Effect.gen(function* () {
             );
             if (done && deleteWorker) {
               next.delete(id);
+              index.delete(id);
               known.delete(id);
               continue;
             }
@@ -441,57 +516,74 @@ const make = Effect.gen(function* () {
       }
       if (next.size !== state.size || [...next].some(([key, value]) => state.get(key) !== value))
         yield* save(next);
-      yield* changed;
+      yield* publishSnapshot(buildSnapshot(index, settingsNow));
     }),
   );
 
+  function buildSnapshot(
+    index: ReadonlyMap<ThreadId, Child>,
+    settingsNow: CleanupSettings,
+  ): SidebarSubagents {
+    const byParent: Record<
+      string,
+      { visible: SidebarSubagentEntry[]; hidden: SidebarSubagentEntry[] }
+    > = Object.create(null);
+    const nestedDagWorkerThreadIds: ThreadId[] = [];
+    for (const [id, child] of index) {
+      const entry = toEntry(child, state.get(id));
+      const siblings = (byParent[child.parentThreadId] ??= { visible: [], hidden: [] });
+      (entry.sidebarHiddenAt === null ? siblings.visible : siblings.hidden).push(entry);
+      if (child.dag) nestedDagWorkerThreadIds.push(id);
+    }
+    return {
+      byParent,
+      nestedDagWorkerThreadIds,
+      settings: {
+        autoCleanupMinutes: settingsNow.subagentAutoCleanupMinutes,
+        autoDeleteDagWorkers: settingsNow.subagentAutoDeleteDagWorkers,
+      },
+    };
+  }
+
   const sidebar = semaphore.withPermits(1)(
     Effect.gen(function* () {
-      const configured = yield* settings.getSettings;
       const index = yield* loadIndex;
-      const byParent: Record<
-        string,
-        { visible: SidebarSubagentEntry[]; hidden: SidebarSubagentEntry[] }
-      > = Object.create(null);
-      const nestedDagWorkerThreadIds: ThreadId[] = [];
+      const now = yield* Clock.currentTimeMillis;
+      let next: Map<string, ThreadState> | undefined;
       for (const [id, child] of index) {
         const row = state.get(id);
-        const entry = toEntry(
-          child,
-          row !== undefined && (active(child) || row.activity !== activity(child))
-            ? { ...row, sidebarHiddenAt: null, cleanupDueAt: null }
-            : row,
-        );
-        const siblings = (byParent[child.parentThreadId] ??= { visible: [], hidden: [] });
-        (entry.sidebarHiddenAt === null ? siblings.visible : siblings.hidden).push(entry);
-        if (child.dag) nestedDagWorkerThreadIds.push(id);
+        if (!row || (row.sidebarHiddenAt === null && row.cleanupDueAt === null)) continue;
+        if (
+          row.activity !== activity(child) ||
+          child.shell.pinnedAt != null ||
+          (yield* hasWork(child, now))
+        ) {
+          (next ??= new Map(state)).set(id, { ...fresh(child), keepOpen: row.keepOpen });
+        }
       }
-      return {
-        byParent,
-        nestedDagWorkerThreadIds,
-        settings: {
-          autoCleanupMinutes: configured.subagentAutoCleanupMinutes,
-          autoDeleteDagWorkers: configured.subagentAutoDeleteDagWorkers,
-        },
-      } satisfies SidebarSubagents;
+      if (next) yield* save(next);
+      const snapshot = buildSnapshot(index, configured);
+      yield* publishSnapshot(snapshot);
+      return snapshot;
     }),
   );
 
   const action = (id: ThreadId, operation: boolean | "dismiss") =>
     semaphore.withPermits(1)(
       Effect.gen(function* () {
-        const child = (yield* loadIndex).get(id);
+        const index = yield* loadIndex;
+        const child = index.get(id);
         if (child === undefined) return yield* new SubagentNotFound();
         const row = state.get(id) ?? fresh(child);
         if (operation === "dismiss" && !(yield* cleanup(child, "dismiss")))
           return yield* new SubagentConflict();
         const timestamp = yield* Clock.currentTimeMillis;
-        const configured = operation === false ? yield* settings.getSettings : null;
-        const minutes = configured?.subagentAutoCleanupMinutes ?? null;
+        const settingsNow = operation === false ? configured : null;
+        const minutes = settingsNow?.subagentAutoCleanupMinutes ?? null;
         const deleteWorker =
           operation === false &&
           child.dag !== undefined &&
-          configured?.subagentAutoDeleteDagWorkers === true &&
+          settingsNow?.subagentAutoDeleteDagWorkers === true &&
           child.shell.lineage.relationshipToParent !== "subagent" &&
           !child.shell.lineage.sideChat;
         const delayMs =
@@ -510,23 +602,29 @@ const make = Effect.gen(function* () {
           delayMs,
           activity: activity(child),
         };
+        if (delayMs !== null) armRevisions.set(updated, revision);
         yield* save(new Map(state).set(id, updated));
-        yield* changed;
+        yield* publishSnapshot(buildSnapshot(index, configured));
         return toEntry(child, updated);
       }),
     );
 
   const heartbeat = Effect.fnUntraced(function* (id: ThreadId) {
-    if (!known.has(id) && !(yield* semaphore.withPermits(1)(loadIndex)).has(id))
-      return yield* new SubagentNotFound();
-    // Record before waiting for a sweep that might be about to release a session.
-    viewing.set(id, yield* Clock.currentTimeMillis);
+    // Pause an in-flight cleanup before waiting for the index/state semaphore, but never
+    // acknowledge a stale membership entry.
+    const beat = yield* Clock.currentTimeMillis;
+    viewing.set(id, beat);
     yield* semaphore.withPermits(1)(
       Effect.gen(function* () {
+        const index = yield* loadIndex;
+        if (!index.has(id)) {
+          if (viewing.get(id) === beat) viewing.delete(id);
+          return yield* new SubagentNotFound();
+        }
         const row = state.get(id);
         if (row?.cleanupDueAt == null) return;
         yield* save(new Map(state).set(id, { ...row, cleanupDueAt: null, armedForDelete: false }));
-        yield* changed;
+        yield* publishSnapshot(buildSnapshot(index, configured));
       }),
     );
   });
@@ -536,6 +634,8 @@ const make = Effect.gen(function* () {
     sweep,
     action,
     heartbeat,
+    settingsChanges,
+    onSettingsChanged,
     events: Stream.fromPubSub(events),
     isTracked: (id: ThreadId) => known.has(id),
   };

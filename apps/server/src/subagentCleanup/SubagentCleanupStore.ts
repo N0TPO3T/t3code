@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -23,10 +24,23 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const destination = path.join(stateDir, "subagent-sidebar-state.json");
   const temporary = destination + ".tmp";
-  const initial = (yield* fs.exists(destination))
-    ? yield* fs
-        .readFileString(destination)
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(State))))
+  const initial: typeof State.Type = (yield* fs.exists(destination))
+    ? yield* fs.readFileString(destination).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(State))),
+        Effect.catchTags({
+          SchemaError: Effect.fn("SubagentCleanupStore.recoverCorruptState")(function* (cause) {
+            const backup = `${destination}.corrupt.${yield* Clock.currentTimeMillis}`;
+            const preserved = yield* fs.rename(destination, backup).pipe(Effect.result);
+            yield* Effect.logWarning("Ignoring corrupt subagent sidebar state", {
+              destination,
+              backup,
+              cause,
+              preserved,
+            });
+            return {} as typeof State.Type;
+          }),
+        }),
+      )
     : {};
   const save = (state: typeof State.Type) =>
     fs

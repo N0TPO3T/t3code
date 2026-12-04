@@ -10,6 +10,7 @@ import {
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
+  nestedDagWorkerKeys,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -1982,5 +1983,64 @@ describe("filterSidebarV2VisibleThreads", () => {
       worker,
       orphan,
     ]);
+  });
+
+  it("deduplicates workers below native coordinators reachable from a listed root", () => {
+    const environmentId = EnvironmentId.make("environment");
+    const root = ThreadId.make("root");
+    const native = ThreadId.make("native");
+    const worker = ThreadId.make("worker");
+    const orphan = ThreadId.make("orphan");
+    const child = (
+      threadId: ThreadId,
+      parentThreadId: ThreadId,
+      kind: "provider_native" | "dag_worker",
+    ) => ({
+      threadId,
+      parentThreadId,
+      kind,
+      projectId: ProjectId.make("project"),
+      title: threadId,
+      status: "idle" as const,
+      hasPendingAttention: false,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-01",
+      settledAt: null,
+      autoCleanupAt: null,
+      keepOpen: false,
+      sidebarHiddenAt: null,
+      isPinned: false,
+    });
+    const snapshots = new Map([
+      [
+        environmentId,
+        {
+          byParent: {
+            [root]: { visible: [child(native, root, "provider_native")], hidden: [] },
+            [native]: {
+              visible: [],
+              hidden: [{ ...child(worker, native, "dag_worker"), sidebarHiddenAt: "2026-01-01" }],
+            },
+            unattached: {
+              visible: [child(orphan, ThreadId.make("unattached"), "dag_worker")],
+              hidden: [],
+            },
+          },
+          nestedDagWorkerThreadIds: [worker, orphan],
+          settings: { autoCleanupMinutes: 2 as const, autoDeleteDagWorkers: false },
+        },
+      ],
+    ]);
+    const threads = [root, worker, orphan].map((id) => ({
+      id,
+      environmentId,
+      projectId: "project",
+      archivedAt: null,
+      lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+    }));
+    const nested = nestedDagWorkerKeys(threads, snapshots);
+    expect(
+      filterSidebarV2VisibleThreads(threads, null, new Set(), nested).map(({ id }) => id),
+    ).toEqual([root, orphan]);
   });
 });

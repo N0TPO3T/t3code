@@ -22194,7 +22194,6 @@
   "aaba0d72e1fa89c6": [{ "i": 1, "v": "v" }, " minutes"],
   "63250956d74757f8": "sidebar agent subagent worker hide automatic cleanup minutes",
   "9e896b57870aaee0": "sidebar DAG worker permanently delete automatic cleanup",
-  "28dcb7a2f830068b": "Open in right split",
   "b84b7060d53d9392": "Restore subagent",
   "231973c015307f70": "Hide now",
   "01355ba13a7d0c84": "Allow auto-close",

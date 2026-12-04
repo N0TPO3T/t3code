@@ -195,6 +195,7 @@ import {
 import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
+  nestedDagWorkerKeys,
   groupSidebarThreadsByProject,
   sidebarFolderExpansionKeys,
   buildBulkTitleRegenerationContextMenuItem,
@@ -1283,23 +1284,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
-  const nestedUnderParent = new Set<string>();
-  if (sidebarSubagents.size > 0) {
-    for (const thread of filterSidebarV2VisibleThreads(
-      listedThreads,
-      scopedProjectKeys,
-      delegatedUnderParent,
-    )) {
-      const group = sidebarSubagents.get(thread.environmentId)?.byParent[thread.id];
-      if (!group) continue;
-      for (const child of [...group.visible, ...group.hidden]) {
-        if (child.kind === "dag_worker")
-          nestedUnderParent.add(
-            scopedThreadKey(scopeThreadRef(thread.environmentId, child.threadId)),
-          );
-      }
-    }
-  }
+  const nestedUnderParent = nestedDagWorkerKeys(
+    sidebarSubagents.size === 0
+      ? []
+      : filterSidebarV2VisibleThreads(listedThreads, scopedProjectKeys, delegatedUnderParent),
+    sidebarSubagents,
+  );
   const threadSearch = useThreadSearch(
     connectedEnvironmentIds,
     threadSearchQuery,

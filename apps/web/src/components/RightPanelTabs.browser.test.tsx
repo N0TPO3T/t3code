@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { commands, page, userEvent } from "vite-plus/test/browser";
@@ -12,6 +12,7 @@ import { act, render, stubGlobal } from "../../test/render";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RightPanelTabs, type RightPanelTabsProps } from "./RightPanelTabs";
 import { subscribePreviewAction } from "./preview/previewActionBus";
+import { PanelLayoutControls, WorkspaceTitlebarControls } from "./chat/PanelLayoutControls";
 
 const navigateHistory = vi.hoisted(() => vi.fn());
 vi.mock("../navigationHistory", () => ({ canNavigateHistory: () => true, navigateHistory }));
@@ -255,6 +256,72 @@ it("shows scroll arrows only when the panel tabs and add button cannot fit", asy
   await expect.element(arrows).toBeVisible();
   container.style.width = `${fitWidth + 3}px`;
   await expect.element(arrows).not.toBeInTheDocument();
+});
+
+it("keeps the tab scroll buttons clickable beside the fixed controls at 200px", async () => {
+  const noop = () => {};
+  const tabs: RightPanelSurface[] = Array.from({ length: 5 }, (_, i) => ({
+    id: `thread:narrow-panel-${i}`,
+    kind: "thread",
+    threadId: ThreadId.make(`narrow-panel-${i}`),
+  }));
+  await using screen = await render(
+    <div className="fixed inset-x-0 top-0 flex h-64 justify-end">
+      <WorkspaceTitlebarControls
+        showMaximizeControl
+        rightPanelOpen
+        maximized={false}
+        animationsActive={false}
+        onToggleMaximized={noop}
+        maximizeShortcutLabel={null}
+      >
+        <PanelLayoutControls
+          showThreadPanelControl={false}
+          terminalAvailable
+          terminalOpen={false}
+          terminalShortcutLabel={null}
+          threadPanelOpen={false}
+          threadPanelPresentation="inline"
+          threadPanelShortcutLabel={null}
+          rightPanelAvailable
+          rightPanelOpen
+          rightPanelShortcutLabel={null}
+          gitAvailable
+          onToggleGit={noop}
+          onToggleTerminal={noop}
+          onToggleThreadPanel={noop}
+          onToggleRightPanel={noop}
+        />
+      </WorkspaceTitlebarControls>
+      <RightPanelTabs
+        {...(panel(DIFF_SURFACE).props as RightPanelTabsProps)}
+        open
+        maximized={false}
+        widthStorageKey="test:right-panel-overlay-200"
+        defaultWidth={200}
+        surfaces={tabs}
+        activeSurfaceId={tabs[0]!.id}
+      >
+        {null}
+      </RightPanelTabs>
+    </div>,
+  );
+  await expect.element(screen.getByRole("button", { name: "Toggle right panel" })).toBeVisible();
+  const scroll = screen.getByRole("button", { name: "Scroll tabs right" });
+  await expect.element(scroll).toBeEnabled();
+  expect(
+    screen.container.querySelector("[data-preview-panel-mode='inline']")!.getBoundingClientRect()
+      .width,
+  ).toBe(200);
+  const button = scroll.element();
+  const { x, y, width, height } = button.getBoundingClientRect();
+  const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+  expect(hit?.closest("button")).toBe(button);
+  await userEvent.click(scroll);
+  const viewport = screen.container.querySelector(
+    '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+  )!;
+  await vi.waitFor(() => expect(viewport.scrollLeft).toBeGreaterThan(0));
 });
 
 it("drags a Shift-clicked range and closes it from a selected tab's menu", async () => {

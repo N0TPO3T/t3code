@@ -1659,14 +1659,21 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       <div
         className={cn(
           "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] min-w-0 shrink-0 items-center gap-0.5 pl-1.5",
-          props.mode === "inline" && !props.layoutControls && props.maximized ? "pr-28" : "pr-1.5",
+          "pr-1.5",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
           props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
         )}
         data-right-panel-tabbar
+        data-reserve-workspace-controls={
+          props.mode === "inline" && !props.layoutControls ? "" : undefined
+        }
       >
-        <div ref={attachTabStrip} className="flex h-full min-w-0 flex-1 items-center gap-1">
+        <div
+          ref={attachTabStrip}
+          data-right-panel-tabstrip
+          className="flex h-full min-w-0 flex-1 items-center gap-1"
+        >
           <ScrollArea
             radius="none"
             hideScrollbars

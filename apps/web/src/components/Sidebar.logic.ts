@@ -1,6 +1,7 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadKey as threadEntityKey } from "@t3tools/client-runtime/state/entities";
+import type { SidebarSubagents } from "~/lib/subagentSidebarClient";
 import {
   resolveThreadConnectionStatus,
   resolveThreadWorkingStartedAt,
@@ -631,6 +632,31 @@ export function filterSidebarV2VisibleThreads<
         threadEntityKey({ environmentId: thread.environmentId, threadId: thread.id }),
       ),
   );
+}
+
+/** Follow the same links as the recursive tree, including hidden groups and native coordinators. */
+export function nestedDagWorkerKeys(
+  roots: readonly { readonly environmentId: EnvironmentId; readonly id: ThreadId }[],
+  snapshots: ReadonlyMap<EnvironmentId, SidebarSubagents>,
+): ReadonlySet<string> {
+  const nested = new Set<string>();
+  const visited = new Set<string>();
+  const pending = roots.map(({ environmentId, id }) => scopeThreadRef(environmentId, id));
+  for (const ref of pending) {
+    const key = scopedThreadKey(ref);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const group = snapshots.get(ref.environmentId)?.byParent[ref.threadId];
+    if (group === undefined) continue;
+    for (const entries of [group.visible, group.hidden]) {
+      for (const entry of entries) {
+        const child = scopeThreadRef(ref.environmentId, entry.threadId);
+        if (entry.kind === "dag_worker") nested.add(threadEntityKey(child));
+        pending.push(child);
+      }
+    }
+  }
+  return nested;
 }
 
 export function buildBulkTitleRegenerationContextMenuItem(input: {

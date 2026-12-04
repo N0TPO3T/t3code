@@ -71,7 +71,7 @@ it("opens active children in main chat by default and in the parent's split on m
   ).toMatchObject({ kind: "thread", threadId: child.threadId });
   useRightPanelStore.getState().close(parent);
   await userEvent.click(row);
-  await userEvent.click(view.getByRole("button", { name: "Open in right split" }));
+  await userEvent.click(view.getByRole("button", { name: "Open in right panel" }));
   await expect.element(view.getByLabelText("Main chat")).toHaveTextContent("parent");
   expect(
     selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, parent),

@@ -5,6 +5,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  CommandId,
+  type OrchestrationV2ServerCommand,
   ProjectId,
   ProviderSessionId,
   RunId,
@@ -22,6 +24,9 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -41,6 +46,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as Http from "./SubagentCleanupHttp.ts";
 import * as Service from "./SubagentCleanupService.ts";
 import * as Store from "./SubagentCleanupStore.ts";
+import * as DeleteGuard from "./SubagentDeleteGuard.ts";
 
 const t0 = Date.parse("2026-01-01T00:00:00Z");
 const now = DateTime.makeUnsafe(t0);
@@ -71,6 +77,7 @@ const shell = (id: ThreadId, parentThreadId: ThreadId | null = null, createdByPr
     pinnedAt: null,
     activeRunId: null,
     latestRunId: null,
+    latestUserMessageAt: null,
     status: "idle",
     pendingRuntimeRequest: null,
     pendingBackgroundTasks: [],
@@ -106,133 +113,170 @@ const runSnapshot = (
     gates: [],
   }) as unknown as DagRunSnapshot;
 
-const fixture = Effect.gen(function* () {
-  yield* TestClock.setTime(t0);
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-subagent-cleanup-" });
-  const config = yield* Layer.build(configLayer);
-  const { stateDir } = Context.get(config, ServerConfig);
-  const shells = new Map([
-    [parent, shell(parent)],
-    [native, shell(native, parent, true)],
-    [delegated, shell(delegated, parent)],
-    [worker, shell(worker)],
-    [orphan, shell(orphan)],
-  ]);
-  const dag = new Map([
-    [workerRun, runSnapshot(workerRun, worker, parent)],
-    [orphanRun, runSnapshot(orphanRun, orphan, null)],
-  ]);
-  const liveSessions = new Set([childSession, parentSession, busyChildSession]);
-  const released: ProviderSessionId[] = [];
-  const deleted: ThreadId[] = [];
-  const workingRecords = new Set<ThreadId>();
-  let settings = DEFAULT_SERVER_SETTINGS;
-  const layer = Service.layer.pipe(
-    Layer.provideMerge(Store.layer),
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.succeedContext(config),
-        Layer.mock(ServerSettingsService)({ getSettings: Effect.sync(() => settings) }),
-        Layer.mock(DagService)({
-          listRuns: () => Effect.sync(() => [...dag.values()].map(({ run }) => run)),
-          getRunSnapshot: (id) =>
-            Effect.sync(() => {
-              const snapshot = dag.get(id)!;
-              return {
-                ...snapshot,
-                tasks: [...snapshot.tasks],
-                deps: [...snapshot.deps],
-                questions: [...snapshot.questions],
-                gates: [...snapshot.gates],
-              };
-            }),
-        }),
-        Layer.mock(ProjectionStoreV2)({
-          getShellSnapshot: () =>
-            Effect.sync(() => ({
-              schemaVersion: 1,
-              snapshotSequence: 0,
-              threads: [...shells.values()].filter((t) => t.archivedAt === null),
-              archivedThreads: [...shells.values()].filter((t) => t.archivedAt !== null),
-            })),
-          getThreadShell: (id) => Effect.sync(() => shells.get(id) ?? null),
-          listLiveNestedThreads: (id) =>
-            Effect.sync(() =>
-              [...shells.values()]
-                .filter((t) => t.lineage.parentThreadId === id)
-                .map((t) => ({ threadId: t.id, parentThreadId: id })),
-            ),
-          getThreadRecords: (id) =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: shells.get(id),
-                  runtimeRequests: [],
-                  runs: workingRecords.has(id) ? [{ status: "queued" }] : [],
-                  providerSessions:
-                    id === native
-                      ? [childSession, parentSession, busyChildSession].map((id) => ({ id }))
-                      : [],
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-        }),
-        Layer.mock(ProviderSessionManagerV2)({
-          isLive: (id) => Effect.sync(() => liveSessions.has(id)),
-          otherWorkingThreads: ({ providerSessionId }) =>
-            Effect.succeed(providerSessionId === parentSession ? [parent] : []),
-          releaseUnlessBusy: ({ providerSessionId, ownProviderThreadIds, keepIf }) =>
-            Effect.gen(function* () {
-              expect(ownProviderThreadIds).toEqual([]);
-              if (providerSessionId === busyChildSession || (keepIf && (yield* keepIf)))
-                return false;
-              released.push(providerSessionId);
-              return liveSessions.delete(providerSessionId);
-            }),
-        }),
-        Layer.mock(OrchestratorV2)({
-          dispatch: (command) =>
-            Effect.sync(() => {
-              if (command.type !== "thread.delete")
-                throw new Error("Unexpected command: " + command.type);
-              deleted.push(command.threadId);
-              shells.delete(command.threadId);
-              return {} as OrchestratorV2DispatchResult;
-            }),
-        }),
+const fixtureFor = (corrupt?: string) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(t0);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-subagent-cleanup-" });
+    const config = yield* Layer.build(configLayer);
+    const { stateDir } = Context.get(config, ServerConfig);
+    const stateFile = path.join(stateDir, "subagent-sidebar-state.json");
+    if (corrupt !== undefined) yield* fs.writeFileString(stateFile, corrupt);
+    const shells = new Map([
+      [parent, shell(parent)],
+      [native, shell(native, parent, true)],
+      [delegated, shell(delegated, parent)],
+      [worker, shell(worker)],
+      [orphan, shell(orphan)],
+    ]);
+    const dag = new Map([
+      [workerRun, runSnapshot(workerRun, worker, parent)],
+      [orphanRun, runSnapshot(orphanRun, orphan, null)],
+    ]);
+    const liveSessions = new Set([childSession, parentSession, busyChildSession]);
+    const released: ProviderSessionId[] = [];
+    const deleted: ThreadId[] = [];
+    const workingRecords = new Set<ThreadId>();
+    let settings = DEFAULT_SERVER_SETTINGS;
+    let beforeDispatch: (command: OrchestrationV2ServerCommand) => Effect.Effect<void> = () =>
+      Effect.void;
+    const layer = Service.layer.pipe(
+      Layer.provideMerge(Store.layer),
+      Layer.provideMerge(DeleteGuard.layer),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeedContext(config),
+          Layer.mock(ServerSettingsService)({
+            getSettings: Effect.sync(() => settings),
+            subscribeChanges: Effect.succeed(Stream.empty),
+          }),
+          Layer.mock(DagService)({
+            listRuns: () => Effect.sync(() => [...dag.values()].map(({ run }) => run)),
+            getRunSnapshot: (id) =>
+              Effect.sync(() => {
+                const snapshot = dag.get(id)!;
+                return {
+                  ...snapshot,
+                  tasks: [...snapshot.tasks],
+                  deps: [...snapshot.deps],
+                  questions: [...snapshot.questions],
+                  gates: [...snapshot.gates],
+                };
+              }),
+          }),
+          Layer.mock(ProjectionStoreV2)({
+            getShellSnapshot: () =>
+              Effect.sync(() => ({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: [...shells.values()].filter((t) => t.archivedAt === null),
+                archivedThreads: [...shells.values()].filter((t) => t.archivedAt !== null),
+              })),
+            getThreadShell: (id) => Effect.sync(() => shells.get(id) ?? null),
+            listLiveNestedThreads: (id) =>
+              Effect.sync(() =>
+                [...shells.values()]
+                  .filter((t) => t.lineage.parentThreadId === id)
+                  .map((t) => ({ threadId: t.id, parentThreadId: id })),
+              ),
+            getThreadRecords: (id) =>
+              Effect.sync(
+                () =>
+                  ({
+                    thread: shells.get(id),
+                    runtimeRequests: [],
+                    runs: workingRecords.has(id) ? [{ status: "queued" }] : [],
+                    providerSessions:
+                      id === native
+                        ? [childSession, parentSession, busyChildSession].map((id) => ({ id }))
+                        : [],
+                  }) as unknown as OrchestrationV2ThreadProjection,
+              ),
+          }),
+          Layer.mock(ProviderSessionManagerV2)({
+            isLive: (id) => Effect.sync(() => liveSessions.has(id)),
+            otherWorkingThreads: ({ providerSessionId }) =>
+              Effect.succeed(providerSessionId === parentSession ? [parent] : []),
+            releaseUnlessBusy: ({ providerSessionId, ownProviderThreadIds, keepIf }) =>
+              Effect.gen(function* () {
+                expect(ownProviderThreadIds).toEqual([]);
+                if (providerSessionId === busyChildSession || (keepIf && (yield* keepIf)))
+                  return false;
+                released.push(providerSessionId);
+                return liveSessions.delete(providerSessionId);
+              }),
+          }),
+          Layer.mock(OrchestratorV2)({
+            dispatch: (command) =>
+              beforeDispatch(command).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    switch (command.type) {
+                      case "message.dispatch":
+                        workingRecords.add(command.threadId);
+                        break;
+                      case "thread.pin":
+                        shells.set(command.threadId, {
+                          ...shells.get(command.threadId)!,
+                          pinnedAt: now,
+                        });
+                        break;
+                      case "thread.create":
+                        if (!("lineage" in command)) throw new Error("Missing fixture lineage");
+                        shells.set(command.threadId, shell(command.threadId, worker, true));
+                        break;
+                      case "thread.delete":
+                        deleted.push(command.threadId);
+                        shells.delete(command.threadId);
+                        break;
+                      default:
+                        throw new Error("Unexpected command: " + command.type);
+                    }
+                    return {} as OrchestratorV2DispatchResult;
+                  }),
+                ),
+              ),
+          }),
+        ),
       ),
-    ),
-  );
-  const context = yield* Layer.build(layer);
-  const service = Context.get(context, Service.SubagentCleanupService);
-  const entry = (id: ThreadId) =>
-    Effect.map(service.sidebar, (snapshot) => {
-      const group = snapshot.byParent[parent];
-      return group && [...group.visible, ...group.hidden].find((child) => child.threadId === id);
-    });
-  return {
-    shells,
-    dag,
-    service,
-    context,
-    entry,
-    released,
-    deleted,
-    liveSessions,
-    workingRecords,
-    disk: fs.readFileString(path.join(stateDir, "subagent-sidebar-state.json")),
-    setSettings: (patch: Partial<ServerSettings>) =>
-      Effect.sync(() => {
-        settings = { ...settings, ...patch };
-      }),
-    setTask: (patch: Partial<DagTask>) =>
-      Effect.sync(() => {
-        const snapshot = dag.get(workerRun)!;
-        dag.set(workerRun, { ...snapshot, tasks: [{ ...snapshot.tasks[0]!, ...patch }] });
-      }),
-  };
-});
+    );
+    const context = yield* Layer.build(layer);
+    const service = Context.get(context, Service.SubagentCleanupService);
+    const entry = (id: ThreadId) =>
+      Effect.map(service.sidebar, (snapshot) => {
+        const group = snapshot.byParent[parent];
+        return group && [...group.visible, ...group.hidden].find((child) => child.threadId === id);
+      });
+    return {
+      shells,
+      dag,
+      service,
+      context,
+      guarded: Context.get(context, OrchestratorV2),
+      pauseDispatch: (hook: typeof beforeDispatch) => {
+        beforeDispatch = hook;
+      },
+      backup: fs.readFileString(`${stateFile}.corrupt.${t0}`),
+      entry,
+      released,
+      deleted,
+      liveSessions,
+      workingRecords,
+      disk: fs.readFileString(stateFile),
+      setSettings: (patch: Partial<ServerSettings>) =>
+        Effect.suspend(() => {
+          settings = { ...settings, ...patch };
+          return service.onSettingsChanged(settings);
+        }),
+      setTask: (patch: Partial<DagTask>) =>
+        Effect.sync(() => {
+          const snapshot = dag.get(workerRun)!;
+          dag.set(workerRun, { ...snapshot, tasks: [{ ...snapshot.tasks[0]!, ...patch }] });
+        }),
+    };
+  });
+const fixture = fixtureFor();
 
 const test = <E>(
   name: string,
@@ -455,5 +499,155 @@ it.effect(
         sidebarHiddenAt: null,
       });
       expect((yield* request(native + "/heartbeat", "owner", "POST")).status).toBe(204);
+      h.shells.delete(parent);
+      expect((yield* request(native + "/heartbeat", "owner", "POST")).status).toBe(404);
+      expect((yield* request(worker + "/heartbeat", "owner", "POST")).status).toBe(404);
     }).pipe(Effect.provide(platform)),
 );
+
+it.effect.each(["hide", "delete"] as const)(
+  "protects a worker with a message 1ms before its %s deadline and no run yet",
+  (mode) =>
+    fixture.pipe(
+      Effect.flatMap((h) =>
+        Effect.gen(function* () {
+          yield* h.setSettings({ subagentAutoDeleteDagWorkers: mode === "delete" });
+          yield* h.service.sweep;
+          yield* TestClock.setTime(t0 + 120_000);
+          h.shells.set(worker, {
+            ...h.shells.get(worker)!,
+            latestUserMessageAt: DateTime.makeUnsafe(t0 + 119_999),
+          });
+          yield* h.service.sweep;
+          expect(yield* h.entry(worker)).toMatchObject({
+            autoCleanupAt: null,
+            sidebarHiddenAt: null,
+          });
+          expect(h.deleted).toEqual([]);
+        }),
+      ),
+      Effect.provide(platform),
+    ),
+);
+
+it.effect.each([
+  { label: "deletion", disabled: { subagentAutoDeleteDagWorkers: false } },
+  { label: "cleanup", disabled: { subagentAutoCleanupMinutes: null } },
+] as const)("grants fresh delete grace after rapidly toggling $label off/on", ({ disabled }) =>
+  fixture.pipe(
+    Effect.flatMap((h) =>
+      Effect.gen(function* () {
+        yield* h.setSettings({ subagentAutoDeleteDagWorkers: true });
+        yield* h.service.sweep;
+        yield* TestClock.setTime(t0 + 119_000);
+        yield* h.setSettings(disabled);
+        yield* h.setSettings({ subagentAutoCleanupMinutes: 2, subagentAutoDeleteDagWorkers: true });
+        yield* TestClock.setTime(t0 + 120_000);
+        yield* h.service.sweep;
+        expect(h.deleted).toEqual([]);
+        expect((yield* h.entry(worker))?.autoCleanupAt).toBe(iso(t0 + 239_000));
+        yield* TestClock.setTime(t0 + 239_000);
+        yield* h.service.sweep;
+        expect(h.deleted).toEqual([worker]);
+      }),
+    ),
+    Effect.provide(platform),
+  ),
+);
+
+it.effect.each(["{not json", '{"worker":{"keepOpen":"not a boolean"}}'])(
+  "boots over invalid sidebar state: %s",
+  (corrupt) =>
+    fixtureFor(corrupt).pipe(
+      Effect.flatMap((h) =>
+        Effect.gen(function* () {
+          expect(yield* h.backup).toBe(corrupt);
+          yield* h.setSettings({ subagentAutoDeleteDagWorkers: true });
+          yield* TestClock.setTime(t0 + 600_000);
+          yield* h.service.sweep;
+          expect(h.deleted).toEqual([]);
+          expect((yield* h.entry(worker))?.autoCleanupAt).toBe(iso(t0 + 720_000));
+          expect(JSON.parse(yield* h.disk)).toHaveProperty(worker);
+        }),
+      ),
+      Effect.provide(platform),
+    ),
+);
+
+it.effect.each(["message.dispatch", "thread.pin", "thread.create"] as const)(
+  "a committed %s racing an expired delete wins before final verification",
+  (operation) =>
+    fixture.pipe(
+      Effect.flatMap((h) =>
+        Effect.gen(function* () {
+          const childId = ThreadId.make("new-child");
+          const entered = yield* Deferred.make<void>();
+          const finish = yield* Deferred.make<void>();
+          h.pauseDispatch((command) =>
+            command.type === operation
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : Effect.void,
+          );
+          yield* h.setSettings({ subagentAutoDeleteDagWorkers: true });
+          yield* h.service.sweep;
+          yield* TestClock.setTime(t0 + 120_000);
+          const command = {
+            type: operation,
+            commandId: CommandId.make("competing-dispatch"),
+            ...(operation === "thread.create"
+              ? { threadId: childId, lineage: { parentThreadId: worker } }
+              : { threadId: worker }),
+          } as unknown as OrchestrationV2ServerCommand;
+          const writer = yield* Effect.forkChild(h.guarded.dispatch(command));
+          yield* Deferred.await(entered);
+          const sweeping = yield* Effect.forkChild(h.service.sweep);
+          // Run the sweeper to its lock wait before permitting the competing command to commit.
+          yield* TestClock.adjust(0);
+          expect(h.deleted).toEqual([]);
+          yield* Deferred.succeed(finish, undefined);
+          yield* Fiber.join(writer);
+          yield* Fiber.join(sweeping);
+          expect(h.deleted).toEqual([]);
+          expect(h.shells.has(worker)).toBe(true);
+          if (operation === "thread.create")
+            expect(h.shells.get(childId)?.lineage.parentThreadId).toBe(worker);
+          if (operation === "thread.pin") expect(h.shells.get(worker)?.pinnedAt).toBe(now);
+          if (operation === "message.dispatch") expect(h.workingRecords.has(worker)).toBe(true);
+        }),
+      ),
+      Effect.provide(platform),
+    ),
+);
+
+test("sweep and sidebar each unhide record-only queued work", (h) =>
+  Effect.gen(function* () {
+    yield* h.service.action(delegated, "dismiss");
+    h.workingRecords.add(delegated);
+    yield* h.service.sweep;
+    expect(JSON.parse(yield* h.disk)[delegated]).toMatchObject({
+      sidebarHiddenAt: null,
+      cleanupDueAt: null,
+    });
+    h.workingRecords.delete(delegated);
+    yield* h.service.action(delegated, "dismiss");
+    h.workingRecords.add(delegated);
+    expect(yield* h.entry(delegated)).toMatchObject({ sidebarHiddenAt: null, autoCleanupAt: null });
+    expect(JSON.parse(yield* h.disk)[delegated].sidebarHiddenAt).toBeNull();
+  }));
+
+test("does not emit changed events on unchanged sweeps", (h) =>
+  Effect.gen(function* () {
+    yield* h.service.sweep;
+    const notification = yield* Effect.forkChild(Stream.runHead(h.service.events), {
+      startImmediately: true,
+    });
+    yield* h.service.sweep;
+    yield* TestClock.setTime(t0 + 12_000);
+    yield* h.service.sweep;
+    expect(notification.pollUnsafe()).toBeUndefined();
+    yield* h.service.action(delegated, true);
+    expect(yield* Fiber.join(notification)).toMatchObject({
+      _tag: "Some",
+      value: { type: "changed" },
+    });
+  }));
