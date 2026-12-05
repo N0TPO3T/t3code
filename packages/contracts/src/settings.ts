@@ -1572,7 +1572,7 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(2)),
   ),
   subagentAutoDeleteDagWorkers: Schema.Boolean.pipe(
-    Schema.withDecodingDefault(Effect.succeed(false)),
+    Schema.withDecodingDefault(Effect.succeed(true)),
   ),
   backgroundActivity: BackgroundActivitySettings,
 

@@ -298,7 +298,7 @@ const test = <E>(
 test("indexes idle native/delegated children and DAG workers; excludes orphan and archived coordinators", (h) =>
   Effect.gen(function* () {
     const sidebar = yield* h.service.sidebar;
-    expect(sidebar.settings).toEqual({ autoCleanupMinutes: 2, autoDeleteDagWorkers: false });
+    expect(sidebar.settings).toEqual({ autoCleanupMinutes: 2, autoDeleteDagWorkers: true });
     expect(sidebar.byParent[parent]?.visible.map(({ threadId, kind }) => [threadId, kind])).toEqual(
       [
         [native, "provider_native"],
@@ -319,22 +319,38 @@ test("indexes idle native/delegated children and DAG workers; excludes orphan an
     expect(Object.keys((yield* h.service.sidebar).byParent)).toEqual([]);
   }));
 
-test("hides after two minutes, persists visibility and releases only safe idle sessions", (h) =>
+test("deletes expired DAG workers by default, hides other children, and releases only safe idle sessions", (h) =>
   Effect.gen(function* () {
     yield* h.service.sweep;
     expect((yield* h.entry(native))?.autoCleanupAt).toBe(iso(t0 + 120_000));
+    expect((yield* h.entry(worker))?.autoCleanupAt).toBe(iso(t0 + 120_000));
     yield* TestClock.setTime(t0 + 119_999);
     yield* h.service.sweep;
     expect((yield* h.entry(native))?.sidebarHiddenAt).toBeNull();
+    expect(h.deleted).toEqual([]);
+    yield* TestClock.setTime(t0 + 120_000);
+    yield* h.service.sweep;
+    expect(
+      (yield* h.service.sidebar).byParent[parent]?.hidden.map((entry) => entry.threadId),
+    ).toEqual([native, delegated]);
+    expect(h.released).toEqual([childSession]);
+    expect(h.liveSessions).toEqual(new Set([parentSession, busyChildSession]));
+    expect(h.deleted).toEqual([worker]);
+    expect(yield* h.entry(worker)).toBeUndefined();
+    expect(JSON.parse(yield* h.disk)[native].sidebarHiddenAt).toBe(iso(t0 + 120_000));
+    expect(JSON.parse(yield* h.disk)).not.toHaveProperty(worker);
+  }));
+
+test("hides DAG workers instead of deleting them when auto-delete is disabled", (h) =>
+  Effect.gen(function* () {
+    yield* h.setSettings({ subagentAutoDeleteDagWorkers: false });
+    yield* h.service.sweep;
     yield* TestClock.setTime(t0 + 120_000);
     yield* h.service.sweep;
     expect(
       (yield* h.service.sidebar).byParent[parent]?.hidden.map((entry) => entry.threadId),
     ).toEqual([native, delegated, worker]);
-    expect(h.released).toEqual([childSession]);
-    expect(h.liveSessions).toEqual(new Set([parentSession, busyChildSession]));
     expect(h.deleted).toEqual([]);
-    expect(JSON.parse(yield* h.disk)[native].sidebarHiddenAt).toBe(iso(t0 + 120_000));
   }));
 
 test("resets and reveals on rerun, and restarts countdown after keep-open and viewing", (h) =>
@@ -383,6 +399,7 @@ test("resets and reveals on rerun, and restarts countdown after keep-open and vi
 
 test("grants historical DAG workers a full grace period on opt-in and never deletes other children", (h) =>
   Effect.gen(function* () {
+    yield* h.setSettings({ subagentAutoDeleteDagWorkers: false });
     yield* TestClock.setTime(t0 + 600_000);
     yield* h.service.sweep;
     yield* h.setSettings({ subagentAutoDeleteDagWorkers: true });

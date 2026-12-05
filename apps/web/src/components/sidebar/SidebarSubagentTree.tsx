@@ -6,13 +6,11 @@ import { T, useGT, Var } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
-  EyeIcon,
   Minimize2Icon,
   PanelRightIcon,
   PinIcon,
   PinOffIcon,
 } from "lucide-react";
-import { useState } from "react";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "~/contextMenuSource";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import type {
@@ -53,22 +51,21 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
     null,
     expandSchema,
   );
-  const [showHidden, setShowHidden] = useState(false);
   const group = props.groups[props.parent.threadId];
-  if (!group || ancestors.includes(props.parent.threadId)) return null;
+  if (!group || group.visible.length === 0 || ancestors.includes(props.parent.threadId))
+    return null;
   const active = group.visible.filter(
     (child) =>
       child.status === "running" || child.status === "waiting" || child.hasPendingAttention,
   ).length;
-  const expanded = override ?? group.visible.length > 0;
-  const count = group.visible.length + group.hidden.length;
-  const children = [...(expanded ? group.visible : []), ...(showHidden ? group.hidden : [])];
+  const expanded = override ?? true;
+  const count = group.visible.length;
+  const children = expanded ? group.visible : [];
   const openRight = async (id: ThreadId) => {
     if (props.activeThreadKey !== parentKey) await props.navigate(props.parent);
     useRightPanelStore.getState().openThread(props.parent, id);
   };
   const panelLabel = gt`Open in right panel`;
-  const showLabel = gt`Restore subagent`;
   const hideLabel = gt`Hide now`;
   return (
     <div className="ms-4 min-w-0 border-l border-border/70 ps-2">
@@ -95,31 +92,13 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
             </span>
           ) : null}
         </button>
-        {group.hidden.length > 0 ? (
-          <button
-            type="button"
-            className="py-1 hover:text-foreground"
-            aria-expanded={showHidden}
-            onClick={() => setShowHidden(!showHidden)}
-          >
-            {showHidden ? (
-              <T>Hide collapsed subagents</T>
-            ) : (
-              <T>
-                Show <Var>{group.hidden.length}</Var> collapsed subagents
-              </T>
-            )}
-          </button>
-        ) : null}
       </div>
       {children.length > 0 ? (
         <ul className="min-w-0">
           {children.map((child) => {
             const childRef = scopeThreadRef(props.parent.environmentId, child.threadId);
             const selected = props.activeThreadKey === scopedThreadKey(childRef);
-            const hidden = child.sidebarHiddenAt !== null;
             const canDismiss =
-              !hidden &&
               !child.keepOpen &&
               !child.isPinned &&
               !child.hasPendingAttention &&
@@ -139,12 +118,11 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
                   onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
-                    const entries: ContextMenuItem<"panel" | "keep" | "dismiss" | "reveal">[] = [
+                    const entries: ContextMenuItem<"panel" | "keep" | "dismiss">[] = [
                       { id: "panel", label: panelLabel },
                     ];
                     if (props.canOperate) {
-                      if (hidden) entries.push({ id: "reveal", label: showLabel });
-                      else entries.push({ id: "keep", label: keepLabel });
+                      entries.push({ id: "keep", label: keepLabel });
                       if (canDismiss) entries.push({ id: "dismiss", label: hideLabel });
                     }
                     void ensureLocalApi()
@@ -157,8 +135,7 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
                         if (action === "panel") return openRight(child.threadId);
                         if (action === "keep")
                           props.onAction(child.threadId, { keepOpen: !child.keepOpen });
-                        if (action === "dismiss" || action === "reveal")
-                          props.onAction(child.threadId, action);
+                        if (action === "dismiss") props.onAction(child.threadId, action);
                       });
                   }}
                 >
@@ -188,14 +165,7 @@ export function SidebarSubagentTree({ ancestors = [], ...props }: TreeProps) {
                     >
                       <PanelRightIcon aria-hidden />
                     </SubagentActionButton>
-                    {props.canOperate && hidden ? (
-                      <SubagentActionButton
-                        label={showLabel}
-                        onClick={() => props.onAction(child.threadId, "reveal")}
-                      >
-                        <EyeIcon aria-hidden />
-                      </SubagentActionButton>
-                    ) : props.canOperate ? (
+                    {props.canOperate ? (
                       <SubagentActionButton
                         label={keepLabel}
                         onClick={() =>

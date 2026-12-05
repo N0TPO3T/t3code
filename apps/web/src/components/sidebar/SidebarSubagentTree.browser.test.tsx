@@ -78,12 +78,19 @@ it("opens active children in main chat by default and in the parent's split on m
   ).toMatchObject({ kind: "thread", threadId: child.threadId });
 });
 
-it("persists manual collapse against activity, and offers keep, dismiss and restore for settled children", async () => {
+it("persists manual collapse against activity, ignores hidden children in counts, and disappears once all children settle away", async () => {
   using _cleanup = {
     [Symbol.dispose]: () => localStorage.removeItem("t3code:sidebar-subagents:" + parentKey),
   };
   const onAction = vi.fn();
-  const tree = (childEntry: SidebarSubagentEntry) => (
+  const settledHidden: SidebarSubagentEntry = {
+    ...entry,
+    threadId: ThreadId.make("hidden-child"),
+    title: "Already collapsed child",
+    status: "completed",
+    sidebarHiddenAt: entry.updatedAt,
+  };
+  const tree = (childEntry: SidebarSubagentEntry, extraHidden: SidebarSubagentEntry[] = []) => (
     <SidebarSubagentTree
       parent={parent}
       activeThreadKey={null}
@@ -91,34 +98,41 @@ it("persists manual collapse against activity, and offers keep, dismiss and rest
       groups={{
         [parent.threadId]: {
           visible: childEntry.sidebarHiddenAt === null ? [childEntry] : [],
-          hidden: childEntry.sidebarHiddenAt === null ? [] : [childEntry],
+          hidden: childEntry.sidebarHiddenAt === null ? extraHidden : [childEntry, ...extraHidden],
         },
       }}
       canOperate
       onAction={onAction}
     />
   );
-  await using view = await render(tree(entry));
+  await using view = await render(tree(entry, [settledHidden]));
   const toggle = view.getByRole("button", { name: /1 subagents/ });
   const row = view.getByRole("button", { name: entry.title });
+  await expect.element(toggle).toBeVisible();
+  await expect
+    .element(view.getByRole("button", { name: /collapsed subagents/i }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(view.getByRole("button", { name: settledHidden.title }))
+    .not.toBeInTheDocument();
   await expect.element(view.getByRole("button", { name: "Hide now" })).not.toBeInTheDocument();
   await userEvent.click(toggle);
-  await view.rerender(tree({ ...entry, status: "waiting" }));
+  await view.rerender(tree({ ...entry, status: "waiting" }, [settledHidden]));
   await expect.element(row).not.toBeInTheDocument();
   await userEvent.click(toggle);
-  await view.rerender(tree({ ...entry, status: "completed" }));
+  await view.rerender(tree({ ...entry, status: "completed" }, [settledHidden]));
   await expect.element(row).toBeVisible();
   await userEvent.click(view.getByRole("button", { name: "Keep open" }));
   expect(onAction).toHaveBeenLastCalledWith(child.threadId, { keepOpen: true });
-  await view.rerender(tree({ ...entry, status: "completed", keepOpen: true }));
+  await view.rerender(tree({ ...entry, status: "completed", keepOpen: true }, [settledHidden]));
   await userEvent.click(view.getByRole("button", { name: "Allow auto-close" }));
   expect(onAction).toHaveBeenLastCalledWith(child.threadId, { keepOpen: false });
-  await view.rerender(tree({ ...entry, status: "completed" }));
+  await view.rerender(tree({ ...entry, status: "completed" }, [settledHidden]));
   await userEvent.click(view.getByRole("button", { name: "Hide now" }));
   expect(onAction).toHaveBeenLastCalledWith(child.threadId, "dismiss");
-  await view.rerender(tree({ ...entry, status: "completed", sidebarHiddenAt: entry.updatedAt }));
+  await view.rerender(
+    tree({ ...entry, status: "completed", sidebarHiddenAt: entry.updatedAt }, [settledHidden]),
+  );
   await expect.element(row).not.toBeInTheDocument();
-  await userEvent.click(view.getByRole("button", { name: "Show 1 collapsed subagents" }));
-  await userEvent.click(view.getByRole("button", { name: "Restore subagent" }));
-  expect(onAction).toHaveBeenLastCalledWith(child.threadId, "reveal");
+  await expect.element(view.getByRole("button", { name: /subagents/i })).not.toBeInTheDocument();
 });
