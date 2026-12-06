@@ -60,10 +60,38 @@ describe("Codex orchestration context", () => {
       orchestration.includes("Every new delegate review or re-check is a new `delegate_task`"),
     );
     NodeAssert.ok(orchestration.includes("never a `t3_thread_send`"));
+    NodeAssert.ok(orchestration.includes("Select `t3_dag`"));
+    NodeAssert.ok(
+      orchestration.includes("single-step or flat parallel tasks on the subagent rule above"),
+    );
+    NodeAssert.ok(orchestration.includes("linked-machine tasks on `delegate_task`"));
+    NodeAssert.ok(orchestration.includes("brief read-only code inspection"));
+    NodeAssert.ok(orchestration.includes("briefly state the planned nodes"));
+    NodeAssert.ok(
+      orchestration.includes("Start no subagents or DAG runs unless your task says to."),
+    );
+    NodeAssert.ok(!orchestration.includes("ToolSearch"));
     NodeAssert.ok(!orchestration.includes("inheritedOptions"));
     NodeAssert.ok(!orchestration.includes("Prefer native"));
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
     NodeAssert.ok(!orchestration.includes("acp-mcp-call"));
+  });
+
+  it("routes subagents through delegation when native subagents are disabled", () => {
+    const orchestration = Object.entries(
+      buildCodexAdditionalContext(
+        { model: "gpt-6.1-sol" },
+        { browser: true, device: false, nativeSubagents: false },
+      ),
+    )
+      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .map(([, entry]) => entry.value)
+      .join("\n");
+
+    NodeAssert.ok(!orchestration.includes("native subagents"));
+    NodeAssert.ok(!orchestration.includes("spawn_agent"));
+    NodeAssert.ok(orchestration.includes("Use `delegate_task` for subagents"));
+    NodeAssert.ok(orchestration.includes("linked-machine tasks on `delegate_task`"));
   });
 });
 

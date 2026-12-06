@@ -5,9 +5,53 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+describe("T3 orchestration instructions", () => {
+  it("guide DAG selection and worker boundaries across providers", () => {
+    const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false } as const;
+    for (const instructions of [
+      T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+      t3CodeOrchestrationSections(true).join("\n"),
+      t3CodeOrchestrationSections(false).join("\n"),
+      t3AcpPromptWithInstructions({ prompt: "Implement the change.", state }),
+      t3OrchestrationSystemPrompt(true, false)!,
+    ]) {
+      for (const intent of [
+        "Select `t3_dag`",
+        "fan-out/join on upstream outputs",
+        "`ask`/`reply`",
+        "review/rework loops",
+        "decision gates",
+        "shared-directory write serialization",
+        '`action:"run_create"`',
+        '`workspaceAccess:"read"|"write"`',
+        '`workspaceMode:"worktree"`',
+        '`kind:"gate"`',
+        "Omit `model` to inherit your selection",
+        "single-step or flat parallel tasks on the subagent rule above",
+        "linked-machine tasks on `delegate_task`",
+        "brief read-only code inspection",
+        "briefly state the planned nodes",
+        "Start no subagents or DAG runs unless your task says to.",
+      ]) {
+        assert.include(instructions, intent);
+      }
+      assert.notInclude(instructions, "ToolSearch");
+    }
+  });
+
+  it("does not recommend native subagents when disabled", () => {
+    const instructions = t3CodeOrchestrationSections(false).join("\n");
+    assert.notInclude(instructions, "native subagents");
+    assert.notInclude(instructions, "spawn_agent");
+    assert.include(instructions, "Use `delegate_task` for subagents");
+    assert.include(instructions, "linked-machine tasks on `delegate_task`");
+  });
+});
 
 describe("T3 device instructions", () => {
   it("route device work through device_open and give Claude the line that loads the tools", () => {

@@ -63,6 +63,7 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly includeDag?: boolean;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -88,6 +89,9 @@ export async function loadMcpBridge(
       description: "Check delegated work.",
       annotations: { readOnlyHint: false },
     },
+    ...(options.includeDag
+      ? [{ name: "t3_dag", description: "Coordinates dependent tasks." }]
+      : []),
     { name: "preview_snapshot", description: "Inspect the collaborative browser." },
   ].map((tool) => ({
     ...tool,
