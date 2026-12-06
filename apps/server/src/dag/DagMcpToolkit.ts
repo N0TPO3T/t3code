@@ -1,4 +1,9 @@
-import { OrchestratorMcpFailure, ProjectId, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  ProjectId,
+  ProviderOptionSelections,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import * as C from "@t3tools/dag-orchestration/contracts";
 import { Tool, Toolkit } from "effect/ai";
 import * as Effect from "effect/Effect";
@@ -10,6 +15,26 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as DagService from "./DagService.ts";
 
 const Text = TrimmedNonEmptyString;
+const DagTaskModelParam = Schema.Struct({
+  instanceId: Schema.optional(Text),
+  provider: Schema.optional(Text),
+  model: Text,
+  options: Schema.optional(Schema.NullOr(ProviderOptionSelections)),
+});
+const DagTaskParam = Schema.Struct({
+  key: Text,
+  kind: Schema.optional(C.DagTask.fields.kind),
+  title: Text,
+  spec: Text,
+  deps: Schema.optional(Schema.Array(Text)),
+  model: Schema.optional(DagTaskModelParam),
+  runtimeMode: Schema.optional(C.TaskInput.fields.runtimeMode),
+  interactionMode: Schema.optional(C.TaskInput.fields.interactionMode),
+  workspaceMode: Schema.optional(C.DagWorkspaceMode),
+  workspaceAccess: Schema.optional(C.DagWorkspaceAccess),
+  completionPolicy: Schema.optional(C.DagCompletionPolicy),
+  gate: Schema.optional(C.GateInput),
+});
 const DagTool = Tool.make("t3_dag", {
   description:
     "Run dependency-ordered work in T3 threads. run_create takes title, objective, tasks; task_add adds tasks to runId. Tasks use key, title, spec, deps (keys/IDs), optional model, workspaceMode/access, or kind=gate. run_show inspects progress. Workers: ask(taskId,to,question), then end the turn; task_done(taskId,outcome,summary,artifacts). Coordinators: reply, escalate_question, gate_decide, send or control tasks. gate_open pauses for a decision. See t3-dag skill.",
@@ -39,13 +64,14 @@ const DagTool = Tool.make("t3_dag", {
     title: Schema.optional(Text),
     objective: Schema.optional(Text),
     projectId: Schema.optional(ProjectId),
-    tasks: Schema.optional(Schema.Array(Schema.Json)),
+    tasks: Schema.optional(Schema.Array(DagTaskParam)),
     dispatchMode: C.CreateRunInput.fields.dispatchMode,
     maxConcurrency: C.CreateRunInput.fields.maxConcurrency,
     to: Schema.optional(C.DagActor),
     question: Schema.optional(Text),
     answer: Schema.optional(Text),
-    choices: Schema.optional(Schema.Array(Schema.Json)),
+    choices: C.AskInput.fields.choices,
+    gateChoices: C.GateInput.fields.choices,
     context: C.AskInput.fields.context,
     outcome: Schema.optional(C.CompleteInput.fields.outcome),
     summary: Schema.optional(Text),
@@ -172,7 +198,15 @@ const write = Effect.fn("DagMcpToolkit.write")(
           result: yield* dag.sendToTask(yield* taskId, yield* decodeSend(input), caller),
         };
       case "gate_open": {
-        const gate = yield* dag.openGate(yield* runId, yield* decodeOpenGate(input), caller);
+        const { choices: _askChoices, gateChoices, ...rest } = input;
+        const gate = yield* dag.openGate(
+          yield* runId,
+          yield* decodeOpenGate({
+            ...rest,
+            ...(gateChoices === undefined ? {} : { choices: gateChoices }),
+          }),
+          caller,
+        );
         return { result: { gateId: gate.id, status: "waiting" } };
       }
       case "gate_decide":

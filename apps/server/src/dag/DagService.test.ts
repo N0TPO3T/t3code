@@ -534,12 +534,28 @@ it.effect("invokes t3_dag with caller inference and enforced worker ownership", 
           action: "run_create",
           title: "From tool",
           objective: "Test caller inference",
-          tasks: [{ key: "worker", title: "Worker", spec: "Test" }],
+          tasks: [
+            {
+              key: "worker",
+              title: "Worker",
+              spec: "Test",
+              model: {
+                instanceId: "codex",
+                model: "gpt-6.2-sol",
+                options: [{ id: "reasoningEffort", value: "medium" }],
+              },
+            },
+          ],
         })
         .pipe(Stream.unwrap, Stream.runCollect);
       const [run] = yield* h.dag.listRuns();
       expect(run?.coordinatorThreadId).toBe(coordinatorThreadId);
       const { tasks } = yield* h.dag.getRunSnapshot(run!.id);
+      expect(tasks[0]?.model).toEqual({
+        instanceId: "codex",
+        model: "gpt-6.2-sol",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      });
       yield* tool
         .handle("t3_dag", {
           action: "task_done",
@@ -549,6 +565,56 @@ it.effect("invokes t3_dag with caller inference and enforced worker ownership", 
         })
         .pipe(Stream.unwrap, Stream.runCollect);
       expect((yield* h.dag.getRunSnapshot(run!.id)).tasks[0]?.status).toBe("running");
+
+      const workerScope = {
+        ...(yield* McpInvocation.McpInvocationContext),
+        thread: {
+          threadId: tasks[0]!.threadId!,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: "test-worker",
+        },
+      };
+      yield* tool
+        .handle("t3_dag", {
+          action: "ask",
+          taskId: tasks[0]!.id,
+          to: "coordinator",
+          question: "Which option?",
+          choices: ["Option A", "Option B"],
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provideService(McpInvocation.McpInvocationContext, workerScope),
+        );
+      const asked = (yield* h.dag.getRunSnapshot(run!.id)).questions[0];
+      expect(asked?.choices).toEqual(["Option A", "Option B"]);
+
+      yield* tool
+        .handle("t3_dag", {
+          action: "reply",
+          questionId: asked!.id,
+          answer: "Option A",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect);
+
+      yield* tool
+        .handle("t3_dag", {
+          action: "gate_open",
+          runId: run!.id,
+          taskId: tasks[0]!.id,
+          title: "Approve ship",
+          prompt: "Ready to ship?",
+          gateChoices: [{ id: "ship", label: "Ship", action: "approve" }],
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provideService(McpInvocation.McpInvocationContext, workerScope),
+        );
+      expect((yield* h.dag.getRunSnapshot(run!.id)).gates[0]?.choices).toEqual([
+        { id: "ship", label: "Ship", action: "approve" },
+      ]);
       for (const action of ["run_list", "run_show", "inbox", "run_create", "task_done"]) {
         const scope = yield* McpInvocation.McpInvocationContext;
         const results = yield* tool

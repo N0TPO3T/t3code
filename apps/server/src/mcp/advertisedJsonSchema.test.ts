@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { DagToolkit } from "../dag/DagMcpToolkit.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -103,4 +104,53 @@ it("advertises target.options and modelSelection.options as an object map, not a
     expect(options, tool.name).not.toHaveProperty("anyOf");
     expect(options, tool.name).not.toHaveProperty("items");
   }
+});
+
+it("advertises typed items on every array in t3_dag and direct orchestration tools, which Gemini requires", () => {
+  const missingItems: Array<string> = [];
+  const collect = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, index) => collect(item, `${path}[${index}]`));
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    const record = node as Record<string, unknown>;
+    if (record.type === "array") {
+      const items = record.items;
+      if (
+        typeof items !== "object" ||
+        items === null ||
+        typeof (items as Record<string, unknown>).type !== "string"
+      ) {
+        missingItems.push(path);
+      }
+    }
+    for (const [key, value] of Object.entries(record)) {
+      collect(value, `${path}.${key}`);
+    }
+  };
+
+  for (const tool of [
+    OrchestratorToolkit.tools.orchestrator_capabilities,
+    OrchestratorToolkit.tools.delegate_task,
+    OrchestratorToolkit.tools.task_status,
+    DagToolkit.tools.t3_dag,
+  ]) {
+    collect(advertisedJsonSchema(tool), tool.name);
+  }
+
+  expect(missingItems).toEqual([]);
+  expect(advertisedOptions(DagToolkit.tools.t3_dag, ["tasks"])).toMatchObject({
+    type: "array",
+    items: { type: "object", required: ["key", "title", "spec"] },
+  });
+  expect(advertisedOptions(DagToolkit.tools.t3_dag, ["choices"])).toEqual({
+    type: "array",
+    items: { type: "string" },
+  });
+  expect(advertisedOptions(DagToolkit.tools.t3_dag, ["gateChoices"])).toMatchObject({
+    type: "array",
+    minItems: 1,
+    items: { type: "object", required: ["id", "label", "action"] },
+  });
 });
